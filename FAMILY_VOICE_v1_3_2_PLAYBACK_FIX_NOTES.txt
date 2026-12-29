@@ -1,0 +1,56 @@
+NHẮC CON – FAMILY VOICE v1.3.2 PLAYBACK FIX
+=============================================
+
+Mục tiêu của bản này
+--------------------
+- Sửa luồng phát lại bản ghi bằng Android MediaPlayer theo chế độ bất đồng bộ (prepareAsync).
+- Báo trạng thái phát / phát xong / lỗi từ Android về Flutter.
+- Hiển thị tiến trình phát dạng thời gian hiện tại / tổng thời lượng.
+- Tự giải phóng MediaPlayer khi phát xong hoặc dừng.
+- Ghi log chẩn đoán dưới tag Android: FamilyVoice.
+- Thêm xử lý an toàn hơn khi bắt đầu/dừng MediaRecorder.
+
+Giới hạn
+--------
+- Bản này CHƯA tích hợp thư viện giọng nói vào từng nhiệm vụ và lịch nhắc.
+- Chưa thể xác nhận âm thanh trên máy của bạn sẽ phát được cho đến khi chạy thử trên Emulator/điện thoại.
+- Môi trường tạo bản này không có Flutter SDK hoặc Android SDK nên chưa chạy được flutter build / flutter analyze.
+
+Cách cập nhật an toàn
+---------------------
+1. Giải nén ZIP vào một thư mục mới.
+2. Mở đúng thư mục quanly_con_backup bằng VS Code (thư mục có pubspec.yaml).
+3. Không gỡ cài đặt ứng dụng NHẮC CON trên Emulator.
+4. Không dùng Clear storage / Clear data trong Android Settings.
+5. Mở Terminal ở thư mục dự án, chạy:
+   flutter pub get
+   flutter run -d emulator-5554
+
+Lưu ý dữ liệu
+-------------
+Ứng dụng vẫn dùng applicationId com.example.quanly_con và cùng thư mục
+lưu file nội bộ filesDir/family_voice. Khi cài bản debug cập nhật bằng cùng
+máy/keystore và không gỡ ứng dụng, Android thường giữ dữ liệu app cũ.
+Tuy nhiên, luôn giữ ZIP cũ làm bản dự phòng. Không có bản ZIP nào chứa được
+các file âm thanh đã lưu bên trong bộ nhớ riêng của Emulator.
+
+Kiểm thử phát lại
+-----------------
+1. Mở Thư viện giọng nói gia đình.
+2. Tăng âm lượng Media của Android Emulator.
+3. Chọn một bản ghi mới (nên ghi thêm 5–10 giây để kiểm thử).
+4. Bấm nút phát.
+5. Kiểm tra nút chuyển về Play khi phát xong và thời gian hiện tại / tổng thời lượng tăng.
+6. Nếu vẫn không nghe tiếng, kiểm tra âm thanh Emulator/host và gửi log có tag FamilyVoice.
+
+Lệnh lấy log (PowerShell)
+-------------------------
+& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" logcat -c
+& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" logcat -v time | Select-String -Pattern "FamilyVoice|MediaPlayer|MediaCodec|AudioTrack|AndroidRuntime"
+
+Kiểm tra micro
+--------------
+- Việc micro đầu vào và loa đầu ra là hai đường riêng. Micro máy tính/Emulator
+  có thể làm bản ghi im lặng; nó không tự giải thích việc MediaPlayer không chạy.
+- Nếu bản ghi mới vẫn im lặng, kiểm tra cấu hình microphone của AVD và quyền
+  micro của Windows, sau đó thử trên điện thoại Android thật.
