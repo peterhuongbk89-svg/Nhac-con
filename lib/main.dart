@@ -188,8 +188,10 @@ class TaskItem {
     this.overdueReminderLimit = 3,
     this.overdueVoiceMessage =
         'Nhiệm vụ {task} đã quá hạn. Con hãy hoàn thành hoặc báo với bố mẹ nhé!',
+    Map<String, String>? reminderVoiceIds,
   })  : completionStatus = completionStatus ?? (done ? 'completed' : 'assigned'),
-        extensionHistory = extensionHistory ?? <TaskExtensionRecord>[];
+        extensionHistory = extensionHistory ?? <TaskExtensionRecord>[],
+        reminderVoiceIds = reminderVoiceIds ?? <String, String>{};
 
   final String id;
   final String title;
@@ -207,6 +209,8 @@ class TaskItem {
   int overdueReminderIntervalMinutes;
   int overdueReminderLimit;
   String overdueVoiceMessage;
+  // Voice record IDs selected for each reminder event. Empty means system/default sound.
+  Map<String, String> reminderVoiceIds;
 
   bool get isCommon => childId == null;
   bool get done => completionStatus == 'completed';
@@ -242,6 +246,7 @@ class TaskItem {
         'overdueReminderIntervalMinutes': overdueReminderIntervalMinutes,
         'overdueReminderLimit': overdueReminderLimit,
         'overdueVoiceMessage': overdueVoiceMessage,
+        'reminderVoiceIds': reminderVoiceIds,
       };
 
   factory TaskItem.fromJson(Map<String, dynamic> json) {
@@ -277,6 +282,9 @@ class TaskItem {
       overdueReminderIntervalMinutes: ((json['overdueReminderIntervalMinutes'] as num?)?.toInt() ?? 15).clamp(5, 1440).toInt(),
       overdueReminderLimit: ((json['overdueReminderLimit'] as num?)?.toInt() ?? 3).clamp(1, 10).toInt(),
       overdueVoiceMessage: json['overdueVoiceMessage'] as String? ?? 'Nhiệm vụ {task} đã quá hạn. Con hãy hoàn thành hoặc báo với bố mẹ nhé!',
+      reminderVoiceIds: (json['reminderVoiceIds'] is Map)
+          ? Map<String, String>.from((json['reminderVoiceIds'] as Map).map((key, value) => MapEntry(key.toString(), value.toString())))
+          : <String, String>{},
     );
   }
 
@@ -319,6 +327,8 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
   final FlutterLocalNotificationsPlugin _notifications =
       FlutterLocalNotificationsPlugin();
   static const MethodChannel _voiceChannel = MethodChannel('nhac_con/voice_reminders');
+  // Native iOS/Android channel dedicated to the family voice library.
+  static const MethodChannel _familyVoiceChannel = MethodChannel('nhac_con/family_voice');
   bool _exactAlarmAllowed = false;
   String? _notificationWarning;
 
@@ -546,19 +556,51 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
         add('overdue_$i', at, message);
       }
 
+      // Resolve the selected family recording for each reminder without
+      // modifying the voice-library files or metadata.
+      final voicePrefs = await SharedPreferences.getInstance();
+      final rawVoiceRecords = voicePrefs.getString('nhac_con_family_voice_records_v1');
+      List<dynamic> voiceRecords = <dynamic>[];
+      if (rawVoiceRecords != null) {
+        try { voiceRecords = jsonDecode(rawVoiceRecords) as List<dynamic>; } catch (_) {}
+      }
+
       for (final reminder in reminders) {
         final eventId = '${task.id}:${reminder.key}';
+        final selectedVoiceId = task.reminderVoiceIds[reminder.key];
+        String? selectedVoicePath;
+        if (selectedVoiceId != null && selectedVoiceId.isNotEmpty) {
+          for (final item in voiceRecords) {
+            if (item is Map && item['id']?.toString() == selectedVoiceId) {
+              final candidate = item['path']?.toString();
+              if (candidate != null && await File(candidate).exists()) selectedVoicePath = candidate;
+              break;
+            }
+          }
+        }
         if (Platform.isIOS) {
+          String? iosSoundName;
+          if (selectedVoicePath != null) {
+            try {
+              iosSoundName = await _familyVoiceChannel.invokeMethod<String>(
+                'prepareNotificationSound',
+                <String, dynamic>{'path': selectedVoicePath, 'voiceId': selectedVoiceId},
+              );
+            } catch (error) {
+              debugPrint('Không chuẩn bị được âm thanh thông báo iOS: $error');
+            }
+          }
           await _notifications.zonedSchedule(
             _iosReminderId(eventId),
             'NHẮC CON: ${task.title}',
             reminder.message,
             tz.TZDateTime.from(reminder.at, tz.local),
-            const NotificationDetails(
+            NotificationDetails(
               iOS: DarwinNotificationDetails(
                 presentAlert: true,
                 presentBadge: true,
                 presentSound: true,
+                sound: iosSoundName,
               ),
             ),
             androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
@@ -573,6 +615,7 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
               'triggerAtMillis': reminder.at.millisecondsSinceEpoch,
               'title': task.title,
               'message': reminder.message,
+              'voicePath': selectedVoicePath,
             },
           );
         }
@@ -2446,6 +2489,18 @@ class _TaskDialog extends StatefulWidget {
 
 class _TaskDialogState extends State<_TaskDialog> {
   static const String _familyTaskValue = '__nhac_con_family__';
+  static const String _voiceStorageKey = 'nhac_con_family_voice_records_v1';
+  static const Map<String, String> _voiceEvents = {
+    'before_start': 'Trước giờ bắt đầu (10 phút)',
+    'start': 'Đến giờ bắt đầu',
+    'before_end': 'Trước hạn hoàn thành (5 phút)',
+    'end': 'Đến hạn hoàn thành',
+    'overdue_1': 'Nhắc quá hạn lần 1',
+    'overdue_2': 'Nhắc quá hạn lần 2',
+    'overdue_3': 'Nhắc quá hạn lần 3',
+  };
+  final Map<String, String> _selectedVoiceIds = <String, String>{};
+  List<Map<String, dynamic>> _voiceRecords = <Map<String, dynamic>>[];
 
   late final TextEditingController _titleController;
   late final TextEditingController _overdueMessageController;
@@ -2461,6 +2516,8 @@ class _TaskDialogState extends State<_TaskDialog> {
   void initState() {
     super.initState();
     final task = widget.initialTask;
+    _selectedVoiceIds.addAll(task?.reminderVoiceIds ?? const <String, String>{});
+    _loadVoiceRecords();
     _titleController = TextEditingController(text: task?.title ?? '');
     _overdueMessageController = TextEditingController(text: task?.overdueVoiceMessage ?? 'Nhiệm vụ {task} đã quá hạn. Con hãy hoàn thành hoặc báo với bố mẹ nhé!');
     _overdueIntervalMinutes = task?.overdueReminderIntervalMinutes ?? 15;
@@ -2475,6 +2532,21 @@ class _TaskDialogState extends State<_TaskDialog> {
     _selectedChildValue = assignedChildExists
         ? task!.childId!
         : _familyTaskValue;
+  }
+
+  Future<void> _loadVoiceRecords() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_voiceStorageKey);
+    if (raw == null || raw.isEmpty || !mounted) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        final records = decoded.whereType<Map>().map((e) => Map<String, dynamic>.from(e))
+            .where((e) => e['id'] is String && e['path'] is String && File(e['path'] as String).existsSync())
+            .toList();
+        if (mounted) setState(() => _voiceRecords = records);
+      }
+    } catch (e) { debugPrint('Không đọc được thư viện giọng nói: $e'); }
   }
 
   @override
@@ -2569,6 +2641,7 @@ class _TaskDialogState extends State<_TaskDialog> {
         overdueReminderIntervalMinutes: _overdueIntervalMinutes,
         overdueReminderLimit: _overdueRepeatLimit,
         overdueVoiceMessage: _overdueMessageController.text.trim().isEmpty ? 'Nhiệm vụ {task} đã quá hạn. Con hãy hoàn thành hoặc báo với bố mẹ nhé!' : _overdueMessageController.text.trim(),
+        reminderVoiceIds: Map<String, String>.from(_selectedVoiceIds),
         extensionHistory: List<TaskExtensionRecord>.of(
           widget.initialTask?.extensionHistory ?? const <TaskExtensionRecord>[],
         ),
@@ -2694,6 +2767,26 @@ class _TaskDialogState extends State<_TaskDialog> {
                 ),
               ),
             ),
+            const SizedBox(height: 18),
+            const Align(alignment: Alignment.centerLeft, child: Text('Giọng nói cho từng mốc nhắc', style: TextStyle(fontWeight: FontWeight.bold))),
+            const SizedBox(height: 6),
+            const Text('Chọn bản ghi đã lưu cho từng mốc. Để mặc định nếu muốn dùng âm thanh hệ thống.', style: TextStyle(fontSize: 12, color: Colors.black54)),
+            if (_voiceRecords.isEmpty)
+              const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('Chưa có bản ghi. Hãy tạo trong mục Thư viện giọng nói.', style: TextStyle(fontSize: 12, color: Colors.black54)))
+            else
+              ..._voiceEvents.entries.map((event) => Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: DropdownButtonFormField<String>(
+                  value: _voiceRecords.any((r) => r['id'] == _selectedVoiceIds[event.key]) ? _selectedVoiceIds[event.key] : '',
+                  isExpanded: true,
+                  decoration: InputDecoration(labelText: event.value, border: const OutlineInputBorder(), isDense: true),
+                  items: <DropdownMenuItem<String>>[
+                    const DropdownMenuItem(value: '', child: Text('Mặc định / không chọn giọng riêng')),
+                    ..._voiceRecords.map((r) => DropdownMenuItem<String>(value: r['id'] as String, child: Text('${r['name'] ?? 'Bản ghi'} • ${r['profile'] ?? ''}', overflow: TextOverflow.ellipsis))),
+                  ],
+                  onChanged: (value) => setState(() { if (value == null || value.isEmpty) { _selectedVoiceIds.remove(event.key); } else { _selectedVoiceIds[event.key] = value; } }),
+                ),
+              )),
             const SizedBox(height: 18),
             const Align(alignment: Alignment.centerLeft, child: Text('Nhắc quá hạn bằng giọng nói', style: TextStyle(fontWeight: FontWeight.bold))),
             const SizedBox(height: 8),

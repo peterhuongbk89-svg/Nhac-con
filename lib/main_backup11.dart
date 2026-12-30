@@ -1,3 +1,4 @@
+import 'dart:async';
 
 import 'dart:convert';
 import 'dart:io';
@@ -5,11 +6,12 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:timezone/data/latest_all.dart' as tzdata;
+import 'package:timezone/data/latest.dart' as tz_data;
 import 'package:timezone/timezone.dart' as tz;
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -32,39 +34,8 @@ class NhacConApp extends StatelessWidget {
         useMaterial3: true,
         colorScheme: ColorScheme.fromSeed(
           seedColor: const Color(0xFF2864D8),
-          primary: const Color(0xFF2864D8),
-          secondary: const Color(0xFF16A6A0),
-          surface: Colors.white,
         ),
-        scaffoldBackgroundColor: const Color(0xFFF4F7FC),
-        visualDensity: VisualDensity.standard,
-        splashFactory: InkSparkle.splashFactory,
-        cardTheme: CardThemeData(
-          color: Colors.white,
-          elevation: 0,
-          margin: EdgeInsets.zero,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        ),
-        filledButtonTheme: FilledButtonThemeData(
-          style: FilledButton.styleFrom(
-            minimumSize: const Size(0, 50),
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
-            textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-          ),
-        ),
-        inputDecorationTheme: InputDecorationTheme(
-          filled: true,
-          fillColor: const Color(0xFFF6F8FC),
-          contentPadding: const EdgeInsets.symmetric(horizontal: 15, vertical: 14),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-          enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: Color(0xFFE6ECF5))),
-          focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: Color(0xFF2864D8), width: 1.5)),
-        ),
-        snackBarTheme: SnackBarThemeData(
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        ),
+        scaffoldBackgroundColor: const Color(0xFFF5F7FB),
       ),
       home: const ParentHomePage(),
     );
@@ -164,6 +135,38 @@ class ProfileAvatar extends StatelessWidget {
 // TASK MODEL
 // =====================================================
 
+class TaskExtensionRecord {
+  const TaskExtensionRecord({
+    required this.minutes,
+    required this.extendedAt,
+    required this.previousDeadline,
+    required this.newDeadline,
+  });
+
+  final int minutes;
+  final DateTime extendedAt;
+  final DateTime previousDeadline;
+  final DateTime newDeadline;
+
+  Map<String, dynamic> toJson() => {
+        'minutes': minutes,
+        'extendedAt': extendedAt.toIso8601String(),
+        'previousDeadline': previousDeadline.toIso8601String(),
+        'newDeadline': newDeadline.toIso8601String(),
+      };
+
+  factory TaskExtensionRecord.fromJson(Map<String, dynamic> json) {
+    final now = DateTime.now();
+    return TaskExtensionRecord(
+      minutes: (json['minutes'] as num?)?.toInt() ?? 0,
+      extendedAt: DateTime.tryParse(json['extendedAt'] as String? ?? '') ?? now,
+      previousDeadline:
+          DateTime.tryParse(json['previousDeadline'] as String? ?? '') ?? now,
+      newDeadline: DateTime.tryParse(json['newDeadline'] as String? ?? '') ?? now,
+    );
+  }
+}
+
 class TaskItem {
   TaskItem({
     required this.id,
@@ -171,32 +174,76 @@ class TaskItem {
     required this.date,
     required this.time,
     this.childId,
-    this.done = false,
-  });
+    bool done = false,
+    String? completionStatus,
+    required this.durationMinutes,
+    List<TaskExtensionRecord>? extensionHistory,
+    this.submittedAt,
+    this.approvedAt,
+    this.rejectedAt,
+    this.rejectionNote,
+    this.overdueReminderIntervalMinutes = 15,
+    this.overdueReminderLimit = 3,
+    this.overdueVoiceMessage =
+        'Nhiệm vụ {task} đã quá hạn. Con hãy hoàn thành hoặc báo với bố mẹ nhé!',
+  })  : completionStatus = completionStatus ?? (done ? 'completed' : 'assigned'),
+        extensionHistory = extensionHistory ?? <TaskExtensionRecord>[];
 
   final String id;
   final String title;
   final DateTime date;
   final String time;
-
   // null means a task shared by the whole family.
   final String? childId;
-
-  bool done;
+  String completionStatus; // assigned | awaitingApproval | completed | notCompleted
+  int durationMinutes;
+  final List<TaskExtensionRecord> extensionHistory;
+  DateTime? submittedAt;
+  DateTime? approvedAt;
+  DateTime? rejectedAt;
+  String? rejectionNote;
+  int overdueReminderIntervalMinutes;
+  int overdueReminderLimit;
+  String overdueVoiceMessage;
 
   bool get isCommon => childId == null;
+  bool get done => completionStatus == 'completed';
+  bool get awaitingApproval => completionStatus == 'awaitingApproval';
+  bool get notCompleted => completionStatus == 'notCompleted';
+  bool get remindersActive => completionStatus == 'assigned';
+
+  String phaseAt([DateTime? clock]) {
+    final now = clock ?? DateTime.now();
+    if (done) return 'Đã hoàn thành';
+    if (awaitingApproval) return 'Chờ phụ huynh duyệt';
+    if (notCompleted) return 'Không hoàn thành';
+    if (!deadlineAt.isAfter(now)) return 'Quá hạn';
+    if (!dateTime.isAfter(now)) return 'Đang thực hiện';
+    return 'Sắp tới';
+  }
 
   Map<String, dynamic> toJson() => {
-    'id': id,
-    'title': title,
-    'date': date.toIso8601String(),
-    'time': time,
-    'childId': childId,
-    'done': done,
-  };
+        'id': id,
+        'title': title,
+        'date': date.toIso8601String(),
+        'time': time,
+        'childId': childId,
+        // Keep legacy key for safe migration from older app builds.
+        'done': done,
+        'completionStatus': completionStatus,
+        'durationMinutes': durationMinutes,
+        'extensionHistory': extensionHistory.map((item) => item.toJson()).toList(),
+        'submittedAt': submittedAt?.toIso8601String(),
+        'approvedAt': approvedAt?.toIso8601String(),
+        'rejectedAt': rejectedAt?.toIso8601String(),
+        'rejectionNote': rejectionNote,
+        'overdueReminderIntervalMinutes': overdueReminderIntervalMinutes,
+        'overdueReminderLimit': overdueReminderLimit,
+        'overdueVoiceMessage': overdueVoiceMessage,
+      };
 
   factory TaskItem.fromJson(Map<String, dynamic> json) {
-    // Hỗ trợ cả các phiên bản trước dùng dateTime và phiên bản hiện tại dùng date/time.
+    // Hỗ trợ dữ liệu cũ dùng dateTime và date/time.
     final legacyDateTime = json['dateTime'] is String
         ? DateTime.tryParse(json['dateTime'] as String)
         : null;
@@ -205,27 +252,41 @@ class TaskItem {
         : legacyDateTime;
     final legacyTime = legacyDateTime == null
         ? null
-        : '${legacyDateTime.hour.toString().padLeft(2, '0')}:'
-            '${legacyDateTime.minute.toString().padLeft(2, '0')}';
+        : '${legacyDateTime.hour.toString().padLeft(2, '0')}:${legacyDateTime.minute.toString().padLeft(2, '0')}';
+    final historyJson = json['extensionHistory'];
+    final history = historyJson is List
+        ? historyJson.whereType<Map>().map((item) => TaskExtensionRecord.fromJson(Map<String, dynamic>.from(item))).toList()
+        : <TaskExtensionRecord>[];
 
     return TaskItem(
-      id: json['id'] as String? ??
-          DateTime.now().microsecondsSinceEpoch.toString(),
+      id: json['id'] as String? ?? DateTime.now().microsecondsSinceEpoch.toString(),
       title: json['title'] as String? ?? 'Nhiệm vụ',
       date: DateUtils.dateOnly(dateValue ?? DateTime.now()),
       time: json['time'] as String? ?? legacyTime ?? '09:00',
       childId: json['childId'] as String?,
       done: json['done'] as bool? ?? false,
+      completionStatus: json['completionStatus'] as String?,
+      durationMinutes: ((json['durationMinutes'] as num?)?.toInt() ?? 120).clamp(5, 43200).toInt(),
+      extensionHistory: history,
+      submittedAt: DateTime.tryParse(json['submittedAt'] as String? ?? ''),
+      approvedAt: DateTime.tryParse(json['approvedAt'] as String? ?? ''),
+      rejectedAt: DateTime.tryParse(json['rejectedAt'] as String? ?? ''),
+      rejectionNote: json['rejectionNote'] as String?,
+      overdueReminderIntervalMinutes: ((json['overdueReminderIntervalMinutes'] as num?)?.toInt() ?? 15).clamp(5, 1440).toInt(),
+      overdueReminderLimit: ((json['overdueReminderLimit'] as num?)?.toInt() ?? 3).clamp(1, 10).toInt(),
+      overdueVoiceMessage: json['overdueVoiceMessage'] as String? ?? 'Nhiệm vụ {task} đã quá hạn. Con hãy hoàn thành hoặc báo với bố mẹ nhé!',
     );
   }
 
-  // Dùng để tính thời điểm nhắc việc từ hai trường date và time.
+  // Start time remains compatible with the original date/time storage.
   DateTime get dateTime {
     final parts = time.split(':');
     final hour = parts.isNotEmpty ? (int.tryParse(parts[0]) ?? 9) : 9;
     final minute = parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0;
     return DateTime(date.year, date.month, date.day, hour, minute);
   }
+
+  DateTime get deadlineAt => dateTime.add(Duration(minutes: durationMinutes));
 }
 
 // =====================================================
@@ -239,7 +300,15 @@ class ParentHomePage extends StatefulWidget {
   State<ParentHomePage> createState() => _ParentHomePageState();
 }
 
-class _ParentHomePageState extends State<ParentHomePage> {
+class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObserver {
+  int _notificationId(String value) {
+    // Stable FNV-1a ID so scheduled alerts can be cancelled after app restarts.
+    var hash = 0x811c9dc5;
+    for (final unit in value.codeUnits) {
+      hash = ((hash ^ unit) * 0x01000193) & 0x7fffffff;
+    }
+    return hash;
+  }
   static const String childKey = 'nhac_con_children';
   static const String taskKey = 'nhac_con_tasks';
   static const String familyKey = 'nhac_con_family_profile';
@@ -255,39 +324,55 @@ class _ParentHomePageState extends State<ParentHomePage> {
 
   final FlutterLocalNotificationsPlugin _notifications =
       FlutterLocalNotificationsPlugin();
+  static const MethodChannel _voiceChannel = MethodChannel('nhac_con/voice_reminders');
+  bool _exactAlarmAllowed = false;
   bool _notificationsReady = false;
   String? _notificationWarning;
 
-  static const int _reminderLeadMinutes = 10;
-  static const String _notificationChannelId = 'nhac_con_task_reminders';
 
   int get completedTasks =>
       tasks.where((task) => task.done).length;
 
   int get pendingTasks =>
-      tasks.where((task) => !task.done).length;
+      tasks.where((task) => !task.done && !task.notCompleted && !task.awaitingApproval).length;
+
+  int get tasksAwaitingApproval => tasks.where((task) => task.awaitingApproval).length;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _startUp();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      final hadExactAlarmPermission = _exactAlarmAllowed;
+      _refreshExactAlarmPermission().then((_) {
+        if (hadExactAlarmPermission != _exactAlarmAllowed) {
+          _rebuildAllReminders();
+        }
+      });
+    }
   }
 
   Future<void> _startUp() async {
     await _initializeNotifications();
     await loadData();
-
+    await _refreshExactAlarmPermission();
     if (!mounted) return;
-    if (_notificationsReady) {
-      await _rebuildAllReminders();
-    }
-
+    await _rebuildAllReminders();
     if (_notificationWarning != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _notificationWarning != null) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(_notificationWarning!)),
-          );
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(_notificationWarning!)));
         }
       });
     }
@@ -295,31 +380,42 @@ class _ParentHomePageState extends State<ParentHomePage> {
 
   Future<void> _initializeNotifications() async {
     try {
-      tzdata.initializeTimeZones();
-      try {
-        final timezoneInfo = await FlutterTimezone.getLocalTimezone();
-        tz.setLocalLocation(tz.getLocation(timezoneInfo.identifier));
-      } catch (error) {
-        // Múi giờ dự phòng cho trường hợp thiết bị không trả về được timezone.
-        tz.setLocalLocation(tz.getLocation('Asia/Tokyo'));
-        debugPrint('Không đọc được múi giờ thiết bị: $error');
-      }
+      // Initialize timezone data and use the phone's real local timezone.
+      tz_data.initializeTimeZones();
+      final localTimezone = await FlutterTimezone.getLocalTimezone();
+      tz.setLocalLocation(tz.getLocation(localTimezone.identifier));
 
-      const initializationSettings = InitializationSettings(
+      const settings = InitializationSettings(
         android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+        iOS: DarwinInitializationSettings(
+          requestAlertPermission: false,
+          requestBadgePermission: false,
+          requestSoundPermission: false,
+        ),
       );
-      await _notifications.initialize(initializationSettings);
-
-      final androidNotifications = _notifications
-          .resolvePlatformSpecificImplementation<
-              AndroidFlutterLocalNotificationsPlugin>();
-      final permissionGranted =
-          await androidNotifications?.requestNotificationsPermission();
-
+      await _notifications.initialize(settings);
       _notificationsReady = true;
-      if (permissionGranted == false) {
-        _notificationWarning =
-            'Ứng dụng chưa được cấp quyền thông báo. Hãy bật quyền NHẮC CON trong Cài đặt điện thoại.';
+
+      // Clear old schedules once, then _rebuildAllReminders restores active tasks.
+      await _notifications.cancelAll();
+      if (Platform.isIOS) {
+ final ios = await _notifications
+    .resolvePlatformSpecificImplementation<
+        IOSFlutterLocalNotificationsPlugin>()
+    ?.requestPermissions(
+      alert: true,
+      badge: true,
+      sound: true,
+    );
+        if (granted == false) {
+          _notificationWarning = 'Bạn hãy cho phép NHẮC CON gửi thông báo trong Cài đặt iPhone.';
+        }
+      } else if (Platform.isAndroid) {
+        final android = _notifications.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+        final granted = await android?.requestNotificationsPermission();
+        if (granted == false) {
+          _notificationWarning = 'Hãy bật quyền thông báo cho NHẮC CON trong Cài đặt Android.';
+        }
       }
     } catch (error) {
       _notificationsReady = false;
@@ -328,76 +424,160 @@ class _ParentHomePageState extends State<ParentHomePage> {
     }
   }
 
-  int _notificationId(TaskItem task) {
-    // FNV-1a tạo ID ổn định giữa các lần mở ứng dụng.
-    var hash = 2166136261;
-    for (final unit in task.id.codeUnits) {
-      hash = ((hash ^ unit) * 16777619) & 0x7fffffff;
+  Future<void> _refreshExactAlarmPermission() async {
+    if (!Platform.isAndroid) {
+      _exactAlarmAllowed = true; // iOS does not use Android exact-alarm permission.
+      return;
     }
-    return hash == 0 ? 1 : hash;
+    try {
+      _exactAlarmAllowed = await _voiceChannel.invokeMethod<bool>('hasExactAlarmPermission') ?? false;
+      if (mounted) setState(() {});
+    } catch (error) {
+      debugPrint('Không kiểm tra được quyền báo thức chính xác: $error');
+    }
+  }
+
+  Future<void> _requestExactAlarmPermission() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _voiceChannel.invokeMethod<void>('requestExactAlarmPermission');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Hãy bật quyền “Báo thức và lời nhắc” trong Cài đặt Android, sau đó quay lại ứng dụng.'),
+      ));
+    } catch (error) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Không mở được cài đặt quyền: $error')));
+    }
+  }
+
+  Future<void> _testVoice() async {
+    try {
+      await _voiceChannel.invokeMethod<void>('speakNow', <String, dynamic>{
+        'title': 'NHẮC CON',
+        'message': 'Xin chào! Đây là giọng nói nhắc việc của ứng dụng NHẮC CON.',
+      });
+    } catch (error) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Không phát thử được giọng nói: $error')));
+    }
   }
 
   Future<void> _scheduleReminder(TaskItem task) async {
-    if (!_notificationsReady) return;
-
     try {
-      final id = _notificationId(task);
-      await _notifications.cancel(id);
-
-      final now = DateTime.now();
-      if (task.done || !task.dateTime.isAfter(now)) return;
-
-      var reminderTime = task.dateTime.subtract(
-        const Duration(minutes: _reminderLeadMinutes),
-      );
-      final reminderIsImmediate = !reminderTime.isAfter(now);
-      if (reminderIsImmediate) {
-        // Nếu nhiệm vụ còn dưới 10 phút nữa, nhắc sớm nhất có thể.
-        reminderTime = now.add(const Duration(seconds: 5));
+      if (!task.remindersActive) {
+        await _cancelReminder(task);
+        return;
       }
 
-      await _notifications.zonedSchedule(
-        id,
-        'NHẮC CON: ${task.title}',
-        reminderIsImmediate
-            ? 'Nhiệm vụ sắp đến giờ thực hiện.'
-            : 'Còn 10 phút nữa đến giờ thực hiện nhiệm vụ.',
-        tz.TZDateTime.from(reminderTime, tz.local),
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            _notificationChannelId,
-            'Nhắc việc NHẮC CON',
-            channelDescription: 'Thông báo nhắc trước giờ thực hiện nhiệm vụ.',
-            importance: Importance.max,
-            priority: Priority.high,
-          ),
-        ),
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-        payload: task.id,
-      );
+      final now = DateTime.now();
+      final startAt = task.dateTime;
+      final endAt = task.deadlineAt;
+      final reminders = <({String key, DateTime at, String message})>[];
+      void add(String key, DateTime at, String message) {
+        if (at.isAfter(now)) reminders.add((key: key, at: at, message: message));
+      }
+
+      add('before_start', startAt.subtract(const Duration(minutes: 10)),
+          'Sắp đến giờ ${task.title}. Con hãy chuẩn bị sách vở và dụng cụ nhé!');
+      add('start', startAt, 'Đã đến giờ ${task.title}. Con hãy bắt đầu nhiệm vụ nhé!');
+      if (task.durationMinutes > 5) {
+        add('before_end', endAt.subtract(const Duration(minutes: 5)),
+            'Chỉ còn 5 phút nữa là hết thời gian ${task.title}. Con hãy cố gắng hoàn thành nhé!');
+      }
+      add('end', endAt, 'Đã hết thời gian dành cho ${task.title}. Con hãy cập nhật kết quả nhiệm vụ nhé!');
+
+      final overdueBase = endAt.isAfter(now)
+          ? endAt.add(Duration(minutes: task.overdueReminderIntervalMinutes))
+          : now.add(Duration(minutes: task.overdueReminderIntervalMinutes));
+      for (var i = 1; i <= task.overdueReminderLimit; i++) {
+        final at = overdueBase.add(Duration(minutes: task.overdueReminderIntervalMinutes * (i - 1)));
+        final message = task.overdueVoiceMessage
+            .replaceAll('{task}', task.title)
+            .replaceAll('{child}', childName(task.childId))
+            .replaceAll('{count}', '$i');
+        add('overdue_$i', at, message);
+      }
+
+      if (Platform.isAndroid) {
+        await _voiceChannel.invokeMethod<void>('cancelTaskReminders', <String, dynamic>{'taskId': task.id});
+        for (final reminder in reminders) {
+          await _voiceChannel.invokeMethod<void>('scheduleReminder', <String, dynamic>{
+            'eventId': '${task.id}:${reminder.key}',
+            'taskId': task.id,
+            'triggerAtMillis': reminder.at.millisecondsSinceEpoch,
+            'title': task.title,
+            'message': reminder.message,
+          });
+        }
+        return;
+      }
+
+      // iOS uses local notifications; iOS does not allow an app to auto-play TTS
+      // while it is suspended, so each reminder is delivered as a visible alert.
+      if (Platform.isIOS && _notificationsReady) {
+        await _cancelReminder(task);
+        for (final reminder in reminders) {
+          final id = _notificationId('${task.id}:${reminder.key}');
+          await _notifications.zonedSchedule(
+            id,
+            'NHẮC CON • ${task.title}',
+            reminder.message,
+            tz.TZDateTime.from(reminder.at, tz.local),
+            const NotificationDetails(
+              iOS: DarwinNotificationDetails(presentAlert: true, presentBadge: true, presentSound: true),
+            ),
+            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+            payload: '${task.id}:${reminder.key}',
+          );
+        }
+      }
     } catch (error) {
-      debugPrint('Không thể lên lịch thông báo: $error');
+      debugPrint('Không thể lên lịch nhắc: $error');
     }
   }
 
   Future<void> _cancelReminder(TaskItem task) async {
-    if (!_notificationsReady) return;
     try {
-      await _notifications.cancel(_notificationId(task));
+      if (Platform.isAndroid) {
+        await _voiceChannel.invokeMethod<void>('cancelTaskReminders', <String, dynamic>{'taskId': task.id});
+      } else if (Platform.isIOS) {
+        for (final key in <String>['before_start', 'start', 'before_end', 'end', ...List.generate(task.overdueReminderLimit, (i) => 'overdue_${i + 1}')]) {
+          await _notifications.cancel(_notificationId('${task.id}:$key'));
+        }
+      }
     } catch (error) {
-      debugPrint('Không thể hủy thông báo: $error');
+      debugPrint('Không thể hủy lịch nhắc: $error');
     }
   }
 
   Future<void> _rebuildAllReminders() async {
-    if (!_notificationsReady) return;
     try {
-      await _notifications.cancelAll();
+      if (Platform.isAndroid) {
+        await _voiceChannel.invokeMethod<void>('cancelAllReminders');
+      } else if (Platform.isIOS && _notificationsReady) {
+        await _notifications.cancelAll();
+      }
       for (final task in tasks) {
-        if (!task.done) await _scheduleReminder(task);
+        await _scheduleReminder(task);
       }
     } catch (error) {
       debugPrint('Không thể đồng bộ lịch nhắc: $error');
+    }
+  }
+
+  Future<void> _speak(String message) async {
+    try {
+      if (Platform.isAndroid) {
+        await _voiceChannel.invokeMethod<void>('speakNow', <String, dynamic>{'title': 'NHẮC CON', 'message': message});
+      } else if (Platform.isIOS && _notificationsReady) {
+        await _notifications.show(
+          _notificationId('instant:${DateTime.now().microsecondsSinceEpoch}'),
+          'NHẮC CON',
+          message,
+          const NotificationDetails(iOS: DarwinNotificationDetails(presentAlert: true, presentBadge: true, presentSound: true)),
+        );
+      }
+    } catch (error) {
+      debugPrint('Không phát được câu thoại/thông báo: $error');
     }
   }
 
@@ -461,12 +641,14 @@ Future<void> loadData() async {
           time: '17:00',
           childId: null,
           done: true,
+          durationMinutes: 60,
         ),
         TaskItem(
           id: 'demo_task_2',
           title: 'Đọc sách 30 phút',
           date: DateUtils.dateOnly(DateTime.now()),
           time: '19:00',
+          durationMinutes: 30,
         ),
       ]);
     }
@@ -627,6 +809,16 @@ Future<void> loadData() async {
             time: current.time,
             childId: null,
             done: current.done,
+            durationMinutes: current.durationMinutes,
+            completionStatus: current.completionStatus,
+            extensionHistory: List<TaskExtensionRecord>.of(current.extensionHistory),
+            submittedAt: current.submittedAt,
+            approvedAt: current.approvedAt,
+            rejectedAt: current.rejectedAt,
+            rejectionNote: current.rejectionNote,
+            overdueReminderIntervalMinutes: current.overdueReminderIntervalMinutes,
+            overdueReminderLimit: current.overdueReminderLimit,
+            overdueVoiceMessage: current.overdueVoiceMessage,
           );
         }
       }
@@ -664,6 +856,111 @@ Future<void> loadData() async {
     await saveData();
     await _scheduleReminder(result);
   }
+
+  Future<void> extendTask(TaskItem task, int minutes) async {
+    if (!mounted || !task.remindersActive || minutes < 5) return;
+    if (task.durationMinutes + minutes > 43200) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Tổng thời lượng nhiệm vụ không được vượt quá 30 ngày.')),
+      );
+      return;
+    }
+
+    final previousDeadline = task.deadlineAt;
+    final extendedAt = DateTime.now();
+    setState(() {
+      task.durationMinutes += minutes;
+      task.extensionHistory.add(
+        TaskExtensionRecord(
+          minutes: minutes,
+          extendedAt: extendedAt,
+          previousDeadline: previousDeadline,
+          newDeadline: task.deadlineAt,
+        ),
+      );
+    });
+
+    await saveData();
+    await _scheduleReminder(task);
+    await _speak('Bố mẹ đã gia hạn thời gian ${task.title} cho con đến ${formatClock(task.deadlineAt)} nhé!');
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Đã gia hạn ${_formatDuration(minutes)}. Hạn mới: ${formatDate(task.deadlineAt)} ${formatClock(task.deadlineAt)}.',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _extendTaskCustom(TaskItem task) async {
+    // Dùng StatefulWidget riêng cho hộp thoại để tránh lỗi vòng đời
+    // Animation/Listenable khi TextField được rebuild trong StatefulBuilder.
+    final minutes = await showDialog<int>(
+      context: context,
+      builder: (_) => const _CustomExtensionDialog(),
+    );
+    if (!mounted || minutes == null) return;
+    await extendTask(task, minutes);
+  }
+
+  String _formatDuration(int minutes) {
+    if (minutes % 60 == 0) return '${minutes ~/ 60} giờ';
+    if (minutes > 60) {
+      return '${minutes ~/ 60} giờ ${minutes % 60} phút';
+    }
+    return '$minutes phút';
+  }
+
+  Future<void> _showExtensionHistory(TaskItem task) async {
+    if (task.extensionHistory.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Lịch sử gia hạn'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: ListView.separated(
+            shrinkWrap: true,
+            itemCount: task.extensionHistory.length,
+            separatorBuilder: (_, __) => const Divider(height: 18),
+            itemBuilder: (context, index) {
+              final record = task.extensionHistory[index];
+              final dateLabel =
+                  '${formatDate(record.extendedAt)} ${formatClock(record.extendedAt)}';
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Lần ${index + 1}: +${_formatDuration(record.minutes)}',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 4),
+                  Text('Thời điểm gia hạn: $dateLabel'),
+                  Text(
+                    'Hạn cũ: ${formatDate(record.previousDeadline)} ${formatClock(record.previousDeadline)}',
+                  ),
+                  Text(
+                    'Hạn mới: ${formatDate(record.newDeadline)} ${formatClock(record.newDeadline)}',
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Đóng'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String formatClock(DateTime value) =>
+      '${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}';
 
   // =====================================================
   // DELETE TASK
@@ -704,21 +1001,73 @@ Future<void> loadData() async {
   }
 
   // =====================================================
-  // TOGGLE TASK
+  // CHILD SUBMISSION / PARENT APPROVAL
   // =====================================================
 
-  Future<void> toggleTask(TaskItem task, bool? value) async {
-    if (!mounted) return;
+  Future<void> submitTaskForApproval(TaskItem task) async {
+    if (!mounted || !task.remindersActive) return;
     setState(() {
-      task.done = value ?? false;
+      task.completionStatus = 'awaitingApproval';
+      task.submittedAt = DateTime.now();
+      task.rejectionNote = null;
     });
-
     await saveData();
-    if (task.done) {
-      await _cancelReminder(task);
-    } else {
-      await _scheduleReminder(task);
-    }
+    await _cancelReminder(task);
+    await _speak('Con đã gửi nhiệm vụ ${task.title} để bố mẹ kiểm tra. Con hãy chờ bố mẹ duyệt nhé!');
+  }
+
+  Future<void> approveTask(TaskItem task) async {
+    if (!mounted || !task.awaitingApproval) return;
+    setState(() {
+      task.completionStatus = 'completed';
+      task.approvedAt = DateTime.now();
+    });
+    await saveData();
+    await _cancelReminder(task);
+    await _speak('Bố mẹ đã duyệt nhiệm vụ ${task.title}. Con làm tốt lắm!');
+  }
+
+  Future<void> rejectTask(TaskItem task) async {
+    if (!mounted || !task.awaitingApproval) return;
+    final controller = TextEditingController();
+    final note = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Yêu cầu bé làm lại?'),
+        content: TextField(
+          controller: controller,
+          maxLines: 3,
+          decoration: const InputDecoration(
+            labelText: 'Lời nhắn cho bé (không bắt buộc)',
+            hintText: 'Ví dụ: Con kiểm tra lại câu 3 nhé.',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Hủy')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, controller.text.trim()), child: const Text('Gửi lại')),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (!mounted || note == null) return;
+    setState(() {
+      task.completionStatus = 'assigned';
+      task.rejectedAt = DateTime.now();
+      task.rejectionNote = note.isEmpty ? null : note;
+    });
+    await saveData();
+    await _scheduleReminder(task);
+    await _speak(note.isEmpty
+        ? 'Bố mẹ chưa duyệt nhiệm vụ ${task.title}. Con hãy kiểm tra và làm lại nhé!'
+        : 'Bố mẹ chưa duyệt nhiệm vụ ${task.title}. ${note}');
+  }
+
+  Future<void> markTaskNotCompleted(TaskItem task) async {
+    if (!mounted || task.done) return;
+    setState(() => task.completionStatus = 'notCompleted');
+    await saveData();
+    await _cancelReminder(task);
   }
 
   // =====================================================
@@ -775,8 +1124,6 @@ Future<void> loadData() async {
     return Material(
       color: Colors.white,
       borderRadius: BorderRadius.circular(18),
-      elevation: 1,
-      shadowColor: const Color(0x14243F70),
       child: InkWell(
         borderRadius: BorderRadius.circular(18),
         onTap: () {
@@ -786,7 +1133,7 @@ Future<void> loadData() async {
               builder: (_) => ChildProgressPage(
                 child: child,
                 tasks: tasks,
-                onToggleTask: (task, value) => toggleTask(task, value),
+                onSubmitTaskForApproval: (task) => submitTaskForApproval(task),
               ),
             ),
           );
@@ -846,18 +1193,17 @@ Future<void> loadData() async {
   Widget taskCard(TaskItem task) {
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 11),
+      padding: const EdgeInsets.all(13),
       decoration: BoxDecoration(
-        color: task.done ? const Color(0xFFF8FAFD) : Colors.white,
+        color: Colors.white,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: task.done ? const Color(0xFFE8EEF5) : const Color(0xFFE5EBF4)),
-        boxShadow: const [BoxShadow(color: Color(0x080E2A50), blurRadius: 10, offset: Offset(0, 3))],
       ),
       child: Row(
         children: [
-          Checkbox(
-            value: task.done,
-            onChanged: (value) => toggleTask(task, value),
+          Container(
+            width: 38, height: 38,
+            decoration: BoxDecoration(color: task.done ? const Color(0xFFE5F7EC) : task.awaitingApproval ? const Color(0xFFFFF2D9) : const Color(0xFFE5EEFF), borderRadius: BorderRadius.circular(12)),
+            child: Icon(task.done ? Icons.check_circle : task.awaitingApproval ? Icons.hourglass_top : task.notCompleted ? Icons.cancel_outlined : Icons.assignment_outlined, color: task.done ? Colors.green : task.awaitingApproval ? Colors.orange : task.notCompleted ? Colors.red : const Color(0xFF2864D8)),
           ),
           Container(
             width: 42,
@@ -890,19 +1236,56 @@ Future<void> loadData() async {
                 ),
                 const SizedBox(height: 5),
                 Text(
-                  '${childName(task.childId)} • ${formatDate(task.date)} • ${task.time}',
+                  '${childName(task.childId)} • ${formatDate(task.date)} • Bắt đầu ${task.time}',
                   style: const TextStyle(
                     fontSize: 11,
                     color: Colors.black54,
                   ),
                 ),
+                const SizedBox(height: 3),
+                Text(
+                  'Kết thúc: ${formatDate(task.deadlineAt)} ${formatClock(task.deadlineAt)} • ${_formatDuration(task.durationMinutes)}',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: Color(0xFF2864D8),
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  task.phaseAt(),
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700,
+                    color: task.done ? Colors.green : task.awaitingApproval ? Colors.orange : task.notCompleted || task.phaseAt() == 'Quá hạn' ? Colors.red : const Color(0xFF2864D8)),
+                ),
+                if (task.extensionHistory.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    'Đã gia hạn ${task.extensionHistory.length} lần',
+                    style: const TextStyle(fontSize: 10, color: Colors.green),
+                  ),
+                ],
               ],
             ),
           ),
+          if (task.awaitingApproval)
+            Column(mainAxisSize: MainAxisSize.min, children: [
+              IconButton(tooltip: 'Phê duyệt', onPressed: () => approveTask(task), icon: const Icon(Icons.check_circle, color: Colors.green)),
+              IconButton(tooltip: 'Yêu cầu làm lại', onPressed: () => rejectTask(task), icon: const Icon(Icons.replay, color: Colors.orange)),
+            ]),
           PopupMenuButton<String>(
             onSelected: (value) {
               if (value == 'edit') {
                 showTaskDialog(task: task);
+              } else if (value == 'extend_30') {
+                extendTask(task, 30);
+              } else if (value == 'extend_60') {
+                extendTask(task, 60);
+              } else if (value == 'extend_custom') {
+                _extendTaskCustom(task);
+              } else if (value == 'history') {
+                _showExtensionHistory(task);
+              } else if (value == 'not_completed') {
+                markTaskNotCompleted(task);
               } else if (value == 'delete') {
                 deleteTask(task);
               }
@@ -912,6 +1295,29 @@ Future<void> loadData() async {
                 value: 'edit',
                 child: Text('Chỉnh sửa'),
               ),
+              if (task.remindersActive) ...[
+                const PopupMenuDivider(),
+                const PopupMenuItem(
+                  value: 'extend_30',
+                  child: Text('Gia hạn thêm 30 phút'),
+                ),
+                const PopupMenuItem(
+                  value: 'extend_60',
+                  child: Text('Gia hạn thêm 1 giờ'),
+                ),
+                const PopupMenuItem(
+                  value: 'extend_custom',
+                  child: Text('Gia hạn tùy chỉnh…'),
+                ),
+              ],
+              if (!task.done && !task.notCompleted)
+                const PopupMenuItem(value: 'not_completed', child: Text('Đánh dấu không hoàn thành', style: TextStyle(color: Colors.red))),
+              if (task.extensionHistory.isNotEmpty)
+                const PopupMenuItem(
+                  value: 'history',
+                  child: Text('Xem lịch sử gia hạn'),
+                ),
+              const PopupMenuDivider(),
               const PopupMenuItem(
                 value: 'delete',
                 child: Text(
@@ -949,6 +1355,7 @@ Future<void> loadData() async {
     List<TaskItem> list,
     IconData icon, {
     required String sectionId,
+    Widget? leadingAvatar,
     VoidCallback? onOpenProgress,
   }) {
     final expanded = _isSectionExpanded(sectionId);
@@ -958,9 +1365,8 @@ Future<void> loadData() async {
       margin: const EdgeInsets.only(bottom: 14),
       decoration: BoxDecoration(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(19),
-        border: Border.all(color: const Color(0xFFE5EBF4)),
-        boxShadow: const [BoxShadow(color: Color(0x080E2A50), blurRadius: 14, offset: Offset(0, 4))],
+        borderRadius: BorderRadius.circular(17),
+        border: Border.all(color: const Color(0xFFE8EDF5)),
       ),
       child: Column(
         children: [
@@ -971,7 +1377,8 @@ Future<void> loadData() async {
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 15),
               child: Row(
                 children: [
-                  Icon(icon, color: const Color(0xFF2864D8)),
+                  leadingAvatar ??
+                      Icon(icon, color: const Color(0xFF2864D8), size: 25),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
@@ -998,40 +1405,32 @@ Future<void> loadData() async {
                       onPressed: onOpenProgress,
                       icon: const Icon(Icons.insights_outlined, size: 19),
                     ),
-                  AnimatedRotation(
-                    turns: expanded ? 0.5 : 0,
-                    duration: const Duration(milliseconds: 220),
-                    curve: Curves.easeOutCubic,
-                    child: const Icon(Icons.keyboard_arrow_down_rounded, color: Color(0xFF2864D8), size: 25),
+                  Icon(
+                    expanded ? Icons.expand_less : Icons.expand_more,
+                    color: const Color(0xFF2864D8),
                   ),
                 ],
               ),
             ),
           ),
-          AnimatedSize(
-            duration: const Duration(milliseconds: 260),
-            curve: Curves.easeInOutCubic,
-            alignment: Alignment.topCenter,
-            child: expanded
-                ? Column(children: [
-                    const Divider(height: 1, color: Color(0xFFE8EDF5)),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 12, 12, 2),
-                      child: list.isEmpty
-                          ? Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.symmetric(vertical: 18),
-                              child: const Column(children: [
-                                Icon(Icons.inbox_outlined, size: 28, color: Color(0xFF9AA8BC)),
-                                SizedBox(height: 7),
-                                Text('Chưa có nhiệm vụ nào.', style: TextStyle(color: Colors.black54, fontSize: 13)),
-                              ]),
-                            )
-                          : Column(children: list.map(taskCard).toList()),
-                    ),
-                  ])
-                : const SizedBox(width: double.infinity),
-          ),
+          if (expanded) ...[
+            const Divider(height: 1, color: Color(0xFFE8EDF5)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 2),
+              child: list.isEmpty
+                  ? const Align(
+                      alignment: Alignment.centerLeft,
+                      child: Padding(
+                        padding: EdgeInsets.only(bottom: 12),
+                        child: Text(
+                          'Chưa có nhiệm vụ nào.',
+                          style: TextStyle(color: Colors.black54),
+                        ),
+                      ),
+                    )
+                  : Column(children: list.map(taskCard).toList()),
+            ),
+          ],
         ],
       ),
     );
@@ -1057,7 +1456,7 @@ Future<void> loadData() async {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 760),
             child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(18, 16, 18, 28),
+              padding: const EdgeInsets.all(20),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -1104,14 +1503,13 @@ Future<void> loadData() async {
                     ],
                   ),
 
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 28),
 
                   const Text(
                     'Xin chào, phụ huynh! 👋',
                     style: TextStyle(
-                      fontSize: 24,
-                      letterSpacing: -0.5,
-                      fontWeight: FontWeight.w800,
+                      fontSize: 25,
+                      fontWeight: FontWeight.bold,
                       color: Color(0xFF18345F),
                     ),
                   ),
@@ -1130,7 +1528,7 @@ Future<void> loadData() async {
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(gradient: const LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Color(0xFF245BC6), Color(0xFF4388EA), Color(0xFF65A5F4)]), borderRadius: BorderRadius.circular(23), boxShadow: const [BoxShadow(color: Color(0x302864D8), blurRadius: 20, offset: Offset(0, 9))]),
+                    decoration: BoxDecoration(gradient: const LinearGradient(colors: [Color(0xFF2864D8), Color(0xFF5797F2)]), borderRadius: BorderRadius.circular(22)),
                     child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                       Row(children: [
                         ProfileAvatar(imagePath: familyProfile.imagePath, emoji: familyProfile.avatarEmoji, size: 54, background: Colors.white),
@@ -1290,12 +1688,34 @@ Future<void> loadData() async {
                       const SizedBox(width: 10),
                       Expanded(
                         child: summaryCard(
-                          'Chưa hoàn thành',
-                          pendingTasks.toString(),
+                          'Chưa xong / Chờ duyệt',
+                          '$pendingTasks / $tasksAwaitingApproval',
                           Icons.pending_actions,
                         ),
                       ),
                     ],
+                  ),
+
+                  const SizedBox(height: 20),
+
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(16), border: Border.all(color: const Color(0xFFE8EDF5))),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      const Row(children: [Icon(Icons.record_voice_over, color: Color(0xFF2864D8)), SizedBox(width: 8), Text('Nhắc việc bằng giọng nói', style: TextStyle(fontWeight: FontWeight.bold))]),
+                      const SizedBox(height: 6),
+                      Text(_exactAlarmAllowed ? 'Đã cấp quyền báo thức chính xác. Android có thể phát lời nhắc sát thời điểm đã đặt.' : 'Chưa có quyền báo thức chính xác. Android có thể trì hoãn lời nhắc khi tiết kiệm pin hoặc khóa màn hình.', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                      const SizedBox(height: 8),
+                      Wrap(spacing: 8, runSpacing: 4, children: [
+                        OutlinedButton.icon(onPressed: _requestExactAlarmPermission, icon: const Icon(Icons.alarm), label: const Text('Cấp quyền nhắc đúng giờ')),
+                        TextButton.icon(onPressed: _testVoice, icon: const Icon(Icons.volume_up), label: const Text('Thử giọng nói')),
+                        OutlinedButton.icon(
+                          onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const FamilyVoicePage())),
+                          icon: const Icon(Icons.mic),
+                          label: const Text('Thư viện giọng nói gia đình'),
+                        ),
+                      ]),
+                    ]),
                   ),
 
                   const SizedBox(height: 20),
@@ -1316,6 +1736,12 @@ Future<void> loadData() async {
                     commonTasks,
                     Icons.groups,
                     sectionId: 'family',
+                    leadingAvatar: ProfileAvatar(
+                      imagePath: familyProfile.imagePath,
+                      emoji: familyProfile.avatarEmoji ?? '🏡',
+                      size: 42,
+                      background: const Color(0xFFE5EEFF),
+                    ),
                     onOpenProgress: () {
                       Navigator.push(
                         context,
@@ -1328,8 +1754,9 @@ Future<void> loadData() async {
                               gender: 'Khác',
                             ),
                             tasks: tasks,
-                            onToggleTask: (task, value) => toggleTask(task, value),
+                            onSubmitTaskForApproval: (task) => submitTaskForApproval(task),
                             showCommonOnly: true,
+                            familyProfile: familyProfile,
                           ),
                         ),
                       );
@@ -1342,6 +1769,15 @@ Future<void> loadData() async {
                       tasksFor(child.id),
                       Icons.person,
                       sectionId: 'child_${child.id}',
+                      leadingAvatar: ProfileAvatar(
+                        imagePath: child.imagePath,
+                        emoji: child.avatarEmoji ??
+                            (child.gender == 'Nam' ? '👦' : '👧'),
+                        size: 42,
+                        background: child.gender == 'Nam'
+                            ? const Color(0xFFE5EEFF)
+                            : const Color(0xFFFFE9E7),
+                      ),
                     );
                   }),
 
@@ -1378,9 +1814,7 @@ Future<void> loadData() async {
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(17),
-        border: Border.all(color: const Color(0xFFE7EDF5)),
-        boxShadow: const [BoxShadow(color: Color(0x070E2A50), blurRadius: 12, offset: Offset(0, 3))],
+        borderRadius: BorderRadius.circular(15),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1394,8 +1828,8 @@ Future<void> loadData() async {
           Text(
             value,
             style: const TextStyle(
-              fontSize: 22,
-              fontWeight: FontWeight.w800,
+              fontSize: 23,
+              fontWeight: FontWeight.bold,
               color: Color(0xFF18345F),
             ),
           ),
@@ -1425,14 +1859,16 @@ class ChildProgressPage extends StatefulWidget {
     super.key,
     required this.child,
     required this.tasks,
-    required this.onToggleTask,
+    required this.onSubmitTaskForApproval,
     this.showCommonOnly = false,
+    this.familyProfile,
   });
 
   final ChildProfile child;
   final List<TaskItem> tasks;
-  final Future<void> Function(TaskItem task, bool value) onToggleTask;
+  final Future<void> Function(TaskItem task) onSubmitTaskForApproval;
   final bool showCommonOnly;
+  final FamilyProfile? familyProfile;
 
   @override
   State<ChildProgressPage> createState() => _ChildProgressPageState();
@@ -1486,7 +1922,10 @@ class _ChildProgressPageState extends State<ChildProgressPage> {
 
   List<TaskItem> get visibleTasks => periodTasks.where((task) {
     if (status == 'Đã xong') return task.done;
-    if (status == 'Chưa xong') return !task.done;
+    if (status == 'Chờ duyệt') return task.awaitingApproval;
+    if (status == 'Quá hạn') return task.phaseAt() == 'Quá hạn';
+    if (status == 'Chưa xong') return !task.done && !task.awaitingApproval && !task.notCompleted;
+    if (status == 'Không hoàn thành') return task.notCompleted;
     return true;
   }).toList();
 
@@ -1533,7 +1972,7 @@ class _ChildProgressPageState extends State<ChildProgressPage> {
   Widget build(BuildContext context) {
     final all = periodTasks;
     final done = all.where((task) => task.done).length;
-    final pending = all.length - done;
+    final pending = all.where((task) => !task.done && !task.awaitingApproval && !task.notCompleted).length;
     final rate = all.isEmpty ? 0.0 : done / all.length;
 
     return Scaffold(
@@ -1552,11 +1991,25 @@ class _ChildProgressPageState extends State<ChildProgressPage> {
               borderRadius: BorderRadius.circular(20),
             ),
             child: Row(children: [
-              const CircleAvatar(backgroundColor: Colors.white24, child: Icon(Icons.person, color: Colors.white)),
+              ProfileAvatar(
+                imagePath: widget.showCommonOnly
+                    ? widget.familyProfile?.imagePath
+                    : widget.child.imagePath,
+                emoji: widget.showCommonOnly
+                    ? (widget.familyProfile?.avatarEmoji ?? '🏡')
+                    : (widget.child.avatarEmoji ??
+                        (widget.child.gender == 'Nam' ? '👦' : '👧')),
+                size: 56,
+                background: Colors.white,
+              ),
               const SizedBox(width: 12),
               Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(
-                  widget.showCommonOnly ? 'Cả gia đình' : widget.child.name,
+                  widget.showCommonOnly
+                      ? (widget.familyProfile?.name ?? 'Cả gia đình')
+                      : widget.child.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
                 ),
                 Text(
@@ -1603,7 +2056,7 @@ class _ChildProgressPageState extends State<ChildProgressPage> {
           const SizedBox(height: 22),
           const Text('Danh sách nhiệm vụ', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF18345F))),
           const SizedBox(height: 10),
-          Wrap(spacing: 8, children: ['Tất cả', 'Đã xong', 'Chưa xong'].map((value) => ChoiceChip(label: Text(value), selected: status == value, onSelected: (_) => setState(() => status = value))).toList()),
+          Wrap(spacing: 8, children: ['Tất cả', 'Đã xong', 'Chờ duyệt', 'Quá hạn', 'Chưa xong', 'Không hoàn thành'].map((value) => ChoiceChip(label: Text(value), selected: status == value, onSelected: (_) => setState(() => status = value))).toList()),
           const SizedBox(height: 10),
           if (visibleTasks.isEmpty)
             Container(padding: const EdgeInsets.all(18), decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14)), child: const Text('Không có nhiệm vụ trong khoảng thời gian này.', textAlign: TextAlign.center, style: TextStyle(color: Colors.black54)))
@@ -1613,17 +2066,35 @@ class _ChildProgressPageState extends State<ChildProgressPage> {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14)),
               child: Row(children: [
-                Checkbox(value: task.done, onChanged: (value) async {
-                  if (value == null) return;
-                  setState(() => task.done = value);
-                  await widget.onToggleTask(task, value);
-                }),
+                Icon(task.done ? Icons.check_circle : task.awaitingApproval ? Icons.hourglass_top : task.phaseAt() == 'Quá hạn' ? Icons.warning_amber_rounded : Icons.radio_button_unchecked,
+                  color: task.done ? Colors.green : task.awaitingApproval ? Colors.orange : task.phaseAt() == 'Quá hạn' ? Colors.red : Colors.blueGrey),
                 Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text(task.title, style: TextStyle(fontWeight: FontWeight.w600, decoration: task.done ? TextDecoration.lineThrough : TextDecoration.none, color: task.done ? Colors.grey : const Color(0xFF18345F))),
                   const SizedBox(height: 3),
-                  Text('${task.date.day}/${task.date.month}/${task.date.year} • ${task.time} • ${task.childId == null ? 'Nhiệm vụ chung' : 'Riêng của bé'}', style: const TextStyle(fontSize: 11, color: Colors.black54)),
+                  Text(
+                    '${task.date.day}/${task.date.month}/${task.date.year} • Bắt đầu ${task.time} • Kết thúc ${task.deadlineAt.hour.toString().padLeft(2, '0')}:${task.deadlineAt.minute.toString().padLeft(2, '0')}',
+                    style: const TextStyle(fontSize: 11, color: Colors.black54),
+                  ),
+                  Text(
+                    task.childId == null ? 'Nhiệm vụ chung' : 'Riêng của bé',
+                    style: const TextStyle(fontSize: 10, color: Colors.black45),
+                  ),
+                  if (task.extensionHistory.isNotEmpty)
+                    Text(
+                      'Đã được gia hạn ${task.extensionHistory.length} lần',
+                      style: const TextStyle(fontSize: 10, color: Colors.green),
+                    ),
+                  const SizedBox(height: 4),
+                  Text(task.phaseAt(), style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600,
+                    color: task.done ? Colors.green : task.awaitingApproval ? Colors.orange : task.phaseAt() == 'Quá hạn' || task.notCompleted ? Colors.red : Colors.blue)),
+                  if (task.rejectionNote != null && task.rejectionNote!.isNotEmpty)
+                    Text('Lời nhắn của bố mẹ: ${task.rejectionNote}', style: const TextStyle(fontSize: 11, color: Colors.red)),
+                  if (!task.done && !task.awaitingApproval && !task.notCompleted)
+                    Align(alignment: Alignment.centerLeft, child: TextButton.icon(
+                      onPressed: () async { await widget.onSubmitTaskForApproval(task); if (mounted) setState(() {}); },
+                      icon: const Icon(Icons.send, size: 16), label: const Text('Gửi bố mẹ duyệt'),
+                    )),
                 ])),
-                Icon(task.done ? Icons.check_circle : Icons.schedule, color: task.done ? Colors.green : Colors.orange, size: 20),
               ]),
             )),
           const SizedBox(height: 20),
@@ -1924,8 +2395,12 @@ class _TaskDialogState extends State<_TaskDialog> {
   static const String _familyTaskValue = '__nhac_con_family__';
 
   late final TextEditingController _titleController;
+  late final TextEditingController _overdueMessageController;
+  late int _overdueIntervalMinutes;
+  late int _overdueRepeatLimit;
   late DateTime _selectedDate;
   late TimeOfDay _selectedTime;
+  int? _selectedDurationMinutes;
   late String _selectedChildValue;
   String? _validationMessage;
 
@@ -1934,8 +2409,13 @@ class _TaskDialogState extends State<_TaskDialog> {
     super.initState();
     final task = widget.initialTask;
     _titleController = TextEditingController(text: task?.title ?? '');
+    _overdueMessageController = TextEditingController(text: task?.overdueVoiceMessage ?? 'Nhiệm vụ {task} đã quá hạn. Con hãy hoàn thành hoặc báo với bố mẹ nhé!');
+    _overdueIntervalMinutes = task?.overdueReminderIntervalMinutes ?? 15;
+    _overdueRepeatLimit = task?.overdueReminderLimit ?? 3;
     _selectedDate = task?.date ?? DateUtils.dateOnly(DateTime.now());
     _selectedTime = task == null ? const TimeOfDay(hour: 19, minute: 0) : _parseTime(task.time);
+    // Nhiệm vụ mới không tự chọn sẵn thời lượng; phụ huynh quyết định theo từng việc.
+    _selectedDurationMinutes = task?.durationMinutes;
 
     final assignedChildExists = task?.childId != null &&
         widget.children.any((child) => child.id == task!.childId);
@@ -1947,7 +2427,14 @@ class _TaskDialogState extends State<_TaskDialog> {
   @override
   void dispose() {
     _titleController.dispose();
+    _overdueMessageController.dispose();
     super.dispose();
+  }
+
+  String _durationLabel(int minutes) {
+    if (minutes % 60 == 0) return '${minutes ~/ 60} giờ';
+    if (minutes > 60) return '${minutes ~/ 60} giờ ${minutes % 60} phút';
+    return '$minutes phút';
   }
 
   TimeOfDay _parseTime(String value) {
@@ -1979,10 +2466,28 @@ class _TaskDialogState extends State<_TaskDialog> {
     setState(() => _selectedTime = picked);
   }
 
+  Future<void> _pickCustomDuration() async {
+    final result = await showDialog<int>(
+      context: context,
+      builder: (_) => _CustomDurationDialog(
+        initialMinutes: _selectedDurationMinutes,
+      ),
+    );
+    if (!mounted || result == null) return;
+    setState(() {
+      _selectedDurationMinutes = result;
+      _validationMessage = null;
+    });
+  }
+
   void _save() {
     final title = _titleController.text.trim();
     if (title.isEmpty) {
       setState(() => _validationMessage = 'Vui lòng nhập tên nhiệm vụ.');
+      return;
+    }
+    if (_selectedDurationMinutes == null) {
+      setState(() => _validationMessage = 'Vui lòng chọn thời lượng phù hợp cho nhiệm vụ.');
       return;
     }
 
@@ -2002,6 +2507,18 @@ class _TaskDialogState extends State<_TaskDialog> {
             ? null
             : _selectedChildValue,
         done: widget.initialTask?.done ?? false,
+        completionStatus: widget.initialTask?.completionStatus,
+        submittedAt: widget.initialTask?.submittedAt,
+        approvedAt: widget.initialTask?.approvedAt,
+        rejectedAt: widget.initialTask?.rejectedAt,
+        rejectionNote: widget.initialTask?.rejectionNote,
+        durationMinutes: _selectedDurationMinutes!,
+        overdueReminderIntervalMinutes: _overdueIntervalMinutes,
+        overdueReminderLimit: _overdueRepeatLimit,
+        overdueVoiceMessage: _overdueMessageController.text.trim().isEmpty ? 'Nhiệm vụ {task} đã quá hạn. Con hãy hoàn thành hoặc báo với bố mẹ nhé!' : _overdueMessageController.text.trim(),
+        extensionHistory: List<TaskExtensionRecord>.of(
+          widget.initialTask?.extensionHistory ?? const <TaskExtensionRecord>[],
+        ),
       ),
     );
   }
@@ -2009,6 +2526,10 @@ class _TaskDialogState extends State<_TaskDialog> {
   @override
   Widget build(BuildContext context) {
     final isEditing = widget.initialTask != null;
+    final durationOptions = <int>{
+      5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 360,
+      if (_selectedDurationMinutes != null) _selectedDurationMinutes!,
+    }.toList()..sort();
     return AlertDialog(
       title: Text(isEditing ? 'Chỉnh sửa nhiệm vụ' : 'Thêm nhiệm vụ'),
       content: SingleChildScrollView(
@@ -2067,9 +2588,82 @@ class _TaskDialogState extends State<_TaskDialog> {
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.access_time),
-              title: const Text('Giờ thực hiện'),
+              title: const Text('Giờ bắt đầu'),
               subtitle: Text(_selectedTime.format(context)),
               onTap: _pickTime,
+            ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<int>(
+              value: _selectedDurationMinutes,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                labelText: 'Thời lượng hoàn thành',
+                helperText: 'Chọn riêng cho từng nhiệm vụ; không có thời lượng mặc định.',
+                border: OutlineInputBorder(),
+              ),
+              hint: const Text('Chọn thời lượng phù hợp'),
+              items: durationOptions
+                  .map(
+                    (minutes) => DropdownMenuItem<int>(
+                      value: minutes,
+                      child: Text(_durationLabel(minutes)),
+                    ),
+                  )
+                  .toList(),
+              onChanged: (value) {
+                if (value != null) {
+                  setState(() {
+                    _selectedDurationMinutes = value;
+                    _validationMessage = null;
+                  });
+                }
+              },
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: _pickCustomDuration,
+                icon: const Icon(Icons.edit, size: 16),
+                label: const Text('Nhập thời lượng khác'),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                _selectedDurationMinutes == null
+                    ? 'Chọn thời lượng để xem hạn hoàn thành dự kiến.'
+                    : 'Hạn hoàn thành dự kiến: ${widget.formatDate(DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, _selectedTime.hour, _selectedTime.minute).add(Duration(minutes: _selectedDurationMinutes!)))} • ${TimeOfDay.fromDateTime(DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, _selectedTime.hour, _selectedTime.minute).add(Duration(minutes: _selectedDurationMinutes!))).format(context)}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: Color(0xFF2864D8),
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            const SizedBox(height: 18),
+            const Align(alignment: Alignment.centerLeft, child: Text('Nhắc quá hạn bằng giọng nói', style: TextStyle(fontWeight: FontWeight.bold))),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<int>(
+              value: _overdueIntervalMinutes,
+              decoration: const InputDecoration(labelText: 'Nhắc lại sau mỗi', border: OutlineInputBorder()),
+              items: [5, 10, 15, 30, 60].map((minutes) => DropdownMenuItem<int>(value: minutes, child: Text('$minutes phút'))).toList(),
+              onChanged: (value) { if (value != null) setState(() => _overdueIntervalMinutes = value); },
+            ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<int>(
+              value: _overdueRepeatLimit,
+              decoration: const InputDecoration(labelText: 'Số lần nhắc lại tối đa', border: OutlineInputBorder()),
+              items: [1, 2, 3, 5, 10].map((count) => DropdownMenuItem<int>(value: count, child: Text('$count lần'))).toList(),
+              onChanged: (value) { if (value != null) setState(() => _overdueRepeatLimit = value); },
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _overdueMessageController,
+              minLines: 2,
+              maxLines: 3,
+              textCapitalization: TextCapitalization.sentences,
+              decoration: const InputDecoration(labelText: 'Nội dung nhắc quá hạn', helperText: 'Có thể dùng {task}, {child}, {count}.', border: OutlineInputBorder()),
             ),
             if (_validationMessage != null) ...[
               const SizedBox(height: 8),
@@ -2101,3 +2695,699 @@ class _TaskDialogState extends State<_TaskDialog> {
   }
 }
 
+
+
+/// Hộp thoại nhập số phút gia hạn có state và controller riêng.
+class _CustomExtensionDialog extends StatefulWidget {
+  const _CustomExtensionDialog({super.key});
+
+  @override
+  State<_CustomExtensionDialog> createState() => _CustomExtensionDialogState();
+}
+
+class _CustomExtensionDialogState extends State<_CustomExtensionDialog> {
+  late final TextEditingController _controller;
+  String? _validationMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: '30');
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _confirm() {
+    final value = int.tryParse(_controller.text.trim());
+    if (value == null || value < 5 || value > 1440) {
+      setState(() {
+        _validationMessage = 'Nhập từ 5 đến 1.440 phút.';
+      });
+      return;
+    }
+    Navigator.of(context).pop(value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Gia hạn nhiệm vụ'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'Số phút gia hạn',
+              hintText: 'Ví dụ: 45',
+              suffixText: 'phút',
+            ),
+            onChanged: (_) {
+              if (_validationMessage != null) {
+                setState(() => _validationMessage = null);
+              }
+            },
+            onSubmitted: (_) => _confirm(),
+          ),
+          if (_validationMessage != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _validationMessage!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Hủy'),
+        ),
+        FilledButton(
+          onPressed: _confirm,
+          child: const Text('Xác nhận'),
+        ),
+      ],
+    );
+  }
+}
+
+
+/// Dialog riêng để quản lý vòng đời TextEditingController và trạng thái nhập liệu.
+class _CustomDurationDialog extends StatefulWidget {
+  const _CustomDurationDialog({super.key, this.initialMinutes});
+
+  final int? initialMinutes;
+
+  @override
+  State<_CustomDurationDialog> createState() => _CustomDurationDialogState();
+}
+
+class _CustomDurationDialogState extends State<_CustomDurationDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(
+      text: widget.initialMinutes?.toString() ?? '',
+    );
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _apply() {
+    final minutes = int.tryParse(_controller.text.trim());
+    if (minutes == null || minutes < 5 || minutes > 43200) {
+      setState(() {
+        _errorText = 'Vui lòng nhập số phút từ 5 đến 43.200.';
+      });
+      return;
+    }
+    Navigator.of(context).pop(minutes);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Thời lượng tùy chỉnh'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        keyboardType: TextInputType.number,
+        onSubmitted: (_) => _apply(),
+        decoration: InputDecoration(
+          labelText: 'Thời lượng (phút)',
+          hintText: 'Ví dụ: 25',
+          helperText: 'Nhập từ 5 đến 43.200 phút.',
+          errorText: _errorText,
+          border: const OutlineInputBorder(),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Hủy'),
+        ),
+        FilledButton(
+          onPressed: _apply,
+          child: const Text('Áp dụng'),
+        ),
+      ],
+    );
+  }
+}
+
+
+// =====================================================
+// FAMILY VOICE LIBRARY - v1.3
+// Human recordings only. Audio files live in app-private storage;
+// SharedPreferences stores metadata and paths only.
+// =====================================================
+
+class FamilyVoicePage extends StatefulWidget {
+  const FamilyVoicePage({super.key});
+
+  @override
+  State<FamilyVoicePage> createState() => _FamilyVoicePageState();
+}
+
+class _FamilyVoicePageState extends State<FamilyVoicePage> {
+  static const MethodChannel _channel = MethodChannel('nhac_con/family_voice');
+  static const String _storageKey = 'nhac_con_family_voice_records_v1';
+  static const List<String> _profiles = ['Bố', 'Mẹ', 'Ông', 'Bà', 'Người thân khác'];
+  static const List<String> _suggestedPrompts = [
+    'Nhắc trước 10 phút',
+    'Đến giờ bắt đầu',
+    'Còn 5 phút',
+    'Đến giờ kết thúc',
+    'Nhắc quá hạn',
+    'Thông báo gia hạn',
+    'Khen ngợi / Đã hoàn thành',
+    'Lời nhắc chung',
+  ];
+
+  final TextEditingController _nameController = TextEditingController(text: 'Nhắc việc chung');
+  List<Map<String, dynamic>> _records = [];
+  String _profile = 'Bố';
+  bool _loading = true;
+  bool _recording = false;
+  bool _busy = false;
+  String? _activePath;
+  DateTime? _recordStartedAt;
+  Timer? _playbackProgressTimer;
+  int _playbackPositionMs = 0;
+  int _playbackDurationMs = 0;
+  bool _progressRequestInFlight = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _channel.setMethodCallHandler(_handleNativePlaybackEvent);
+    _loadRecords();
+  }
+
+  Future<void> _handleNativePlaybackEvent(MethodCall call) async {
+    final args = call.arguments is Map
+        ? Map<dynamic, dynamic>.from(call.arguments as Map)
+        : <dynamic, dynamic>{};
+
+    switch (call.method) {
+      case 'playbackStarted':
+        final path = args['path'] as String?;
+        if (!mounted || path == null) return;
+        setState(() {
+          _activePath = path;
+          _playbackPositionMs = 0;
+          _playbackDurationMs = (args['durationMs'] as num?)?.toInt() ?? 0;
+        });
+        _startPlaybackProgressTimer();
+        break;
+      case 'playbackCompleted':
+      case 'playbackStopped':
+        _resetPlaybackUi();
+        break;
+      case 'playbackError':
+        final message = args['message'] as String? ?? 'Không rõ nguyên nhân.';
+        _resetPlaybackUi();
+        _showMessage('Không phát được bản ghi: $message');
+        break;
+      default:
+        break;
+    }
+  }
+
+  void _startPlaybackProgressTimer() {
+    _playbackProgressTimer?.cancel();
+    _playbackProgressTimer = Timer.periodic(
+      const Duration(milliseconds: 300),
+      (_) async {
+        if (_progressRequestInFlight || !mounted || _activePath == null) return;
+        _progressRequestInFlight = true;
+        try {
+          final progress = await _channel.invokeMapMethod<String, dynamic>(
+            'getPlaybackProgress',
+          );
+          if (!mounted || progress == null) return;
+          final position = (progress['positionMs'] as num?)?.toInt() ?? 0;
+          final duration = (progress['durationMs'] as num?)?.toInt() ?? 0;
+          setState(() {
+            _playbackPositionMs = position;
+            if (duration > 0) _playbackDurationMs = duration;
+          });
+        } catch (_) {
+          // Playback callbacks remain the source of truth if polling fails.
+        } finally {
+          _progressRequestInFlight = false;
+        }
+      },
+    );
+  }
+
+  void _resetPlaybackUi() {
+    _playbackProgressTimer?.cancel();
+    _playbackProgressTimer = null;
+    _progressRequestInFlight = false;
+    if (!mounted) return;
+    setState(() {
+      _activePath = null;
+      _playbackPositionMs = 0;
+      _playbackDurationMs = 0;
+    });
+  }
+
+  String _formatPlaybackTime(int milliseconds) {
+    final seconds = (milliseconds ~/ 1000).clamp(0, 24 * 60 * 60);
+    return '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _loadRecords() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_storageKey);
+    final loaded = <Map<String, dynamic>>[];
+    if (raw != null) {
+      try {
+        final decoded = jsonDecode(raw) as List<dynamic>;
+        for (final item in decoded) {
+          if (item is Map) {
+            final record = Map<String, dynamic>.from(item);
+            final path = record['path'] as String?;
+            if (path != null && await File(path).exists()) loaded.add(record);
+          }
+        }
+      } catch (_) {
+        // Keep the screen usable if old metadata is malformed.
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _records = loaded;
+      _loading = false;
+    });
+    if (loaded.length != (jsonDecodeSafe(raw).length)) await _persistRecords();
+  }
+
+  List<dynamic> jsonDecodeSafe(String? raw) {
+    if (raw == null) return [];
+    try { return jsonDecode(raw) as List<dynamic>; } catch (_) { return []; }
+  }
+
+  Future<void> _persistRecords() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_storageKey, jsonEncode(_records));
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _startRecording() async {
+    if (_busy || _recording) return;
+    setState(() => _busy = true);
+    try {
+      final granted = await _channel.invokeMethod<bool>('requestRecordingPermission') ?? false;
+      if (!granted) {
+        _showMessage('Bạn cần cấp quyền micro để ghi âm giọng nói.');
+        return;
+      }
+      await _channel.invokeMethod<String>('startRecording');
+      if (!mounted) return;
+      setState(() {
+        _recording = true;
+        _recordStartedAt = DateTime.now();
+      });
+    } on PlatformException catch (e) {
+      _showMessage(e.message ?? 'Không thể bắt đầu ghi âm.');
+    } catch (e) {
+      _showMessage('Không thể bắt đầu ghi âm: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _stopAndSaveRecording() async {
+    if (_busy || !_recording) return;
+    setState(() => _busy = true);
+    try {
+      final path = await _channel.invokeMethod<String>('stopRecording');
+      if (path == null || !await File(path).exists()) {
+        _showMessage('Không tìm thấy tệp ghi âm vừa tạo.');
+        return;
+      }
+      final duration = DateTime.now().difference(_recordStartedAt ?? DateTime.now()).inSeconds;
+      if (duration < 1 || (await File(path).length()) < 500) {
+        await _channel.invokeMethod('deleteRecordingFile', {'path': path});
+        _showMessage('Bản ghi quá ngắn hoặc không có âm thanh. Hãy thử ghi lại.');
+        return;
+      }
+      final name = _nameController.text.trim().isEmpty ? 'Lời nhắc mới' : _nameController.text.trim();
+      final record = <String, dynamic>{
+        'id': DateTime.now().microsecondsSinceEpoch.toString(),
+        'name': name,
+        'profile': _profile,
+        'path': path,
+        'createdAt': DateTime.now().toIso8601String(),
+        'durationSeconds': duration,
+      };
+      setState(() => _records.insert(0, record));
+      await _persistRecords();
+      _nameController.text = 'Nhắc việc chung';
+      _showMessage('Đã lưu bản ghi giọng nói của $_profile.');
+    } on PlatformException catch (e) {
+      _showMessage(e.message ?? 'Không thể lưu bản ghi.');
+    } catch (e) {
+      _showMessage('Có lỗi khi lưu bản ghi: $e');
+    } finally {
+      if (mounted) setState(() { _recording = false; _busy = false; _recordStartedAt = null; });
+    }
+  }
+
+  Future<void> _playRecord(Map<String, dynamic> record) async {
+    final path = record['path'] as String?;
+    if (path == null || path.isEmpty) {
+      _showMessage('Bản ghi không có đường dẫn tệp.');
+      return;
+    }
+    if (_recording || _busy) {
+      _showMessage('Hãy kết thúc thao tác ghi âm trước khi nghe lại.');
+      return;
+    }
+
+    try {
+      if (_activePath == path) {
+        await _channel.invokeMethod('stopPlayback');
+        _resetPlaybackUi();
+      } else {
+        if (_activePath != null) {
+          await _channel.invokeMethod('stopPlayback');
+        }
+        _resetPlaybackUi();
+        await _channel.invokeMethod('playRecording', {'path': path});
+        // Native Android báo playbackStarted sau khi MediaPlayer thực sự sẵn sàng.
+      }
+    } on PlatformException catch (e) {
+      _resetPlaybackUi();
+      _showMessage(e.message ?? 'Không phát được bản ghi.');
+    } catch (e) {
+      _resetPlaybackUi();
+      _showMessage('Có lỗi khi phát bản ghi: $e');
+    }
+  }
+
+  Future<void> _deleteRecord(Map<String, dynamic> record) async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Xóa bản ghi?'),
+        content: Text('Bạn có chắc muốn xóa “${record['name']}” của ${record['profile']}? Tệp âm thanh sẽ bị xóa khỏi thiết bị.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Giữ lại')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Xóa')),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+    final path = record['path'] as String;
+    try {
+      if (_activePath == path) {
+        await _channel.invokeMethod('stopPlayback');
+        _resetPlaybackUi();
+      }
+      await _channel.invokeMethod<bool>('deleteRecordingFile', {'path': path});
+      setState(() => _records.removeWhere((item) => item['id'] == record['id']));
+      await _persistRecords();
+      _showMessage('Đã xóa bản ghi.');
+    } catch (e) {
+      _showMessage('Không thể xóa bản ghi: $e');
+    }
+  }
+
+  String _formatDuration(dynamic value) {
+    final seconds = (value as num?)?.toInt() ?? 0;
+    return '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
+  }
+
+  @override
+  void dispose() {
+    _playbackProgressTimer?.cancel();
+    _channel.setMethodCallHandler(null);
+    _nameController.dispose();
+    if (_recording) {
+      _channel.invokeMethod('stopRecording').catchError((_) {});
+    }
+    _channel.invokeMethod('stopPlayback').catchError((_) {});
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final List<Widget> pageChildren = <Widget>[
+      Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: const Color(0xFFE5EAF2)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            const Row(
+              children: <Widget>[
+                Icon(Icons.favorite, color: Color(0xFF2864D8)),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Lưu lại giọng nói thân quen',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Ghi âm giọng thật của bố, mẹ, ông bà hoặc người thân. '
+              'Mỗi bản ghi được lưu riêng, không ghi đè bản cũ.',
+              style: TextStyle(color: Colors.black54, height: 1.4),
+            ),
+            const SizedBox(height: 16),
+            DropdownButtonFormField<String>(
+              value: _profile,
+              decoration: const InputDecoration(
+                labelText: 'Người ghi âm',
+                border: OutlineInputBorder(),
+              ),
+              items: _profiles
+                  .map((profile) => DropdownMenuItem<String>(
+                        value: profile,
+                        child: Text(profile),
+                      ))
+                  .toList(),
+              onChanged: _recording
+                  ? null
+                  : (value) {
+                      if (value != null) {
+                        setState(() => _profile = value);
+                      }
+                    },
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _nameController,
+              enabled: !_recording,
+              decoration: const InputDecoration(
+                labelText: 'Tên lời nhắc / nội dung',
+                hintText: 'Ví dụ: Đến giờ học bài',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: _suggestedPrompts.map((prompt) {
+                return ActionChip(
+                  label: Text(prompt, style: const TextStyle(fontSize: 11)),
+                  onPressed: _recording
+                      ? null
+                      : () => setState(() => _nameController.text = prompt),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: _busy
+                    ? null
+                    : (_recording ? _stopAndSaveRecording : _startRecording),
+                style: FilledButton.styleFrom(
+                  backgroundColor: _recording
+                      ? const Color(0xFFC62828)
+                      : const Color(0xFF2864D8),
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                ),
+                icon: Icon(_recording ? Icons.stop_circle : Icons.mic),
+                label: Text(
+                  _busy
+                      ? 'Đang xử lý...'
+                      : (_recording
+                          ? 'DỪNG VÀ LƯU BẢN GHI'
+                          : 'BẮT ĐẦU GHI ÂM'),
+                ),
+              ),
+            ),
+            if (_recording)
+              const Padding(
+                padding: EdgeInsets.only(top: 10),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Icon(Icons.fiber_manual_record,
+                        color: Colors.red, size: 14),
+                    SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Đang ghi âm... Hãy nói rõ ràng, giữ điện thoại cách miệng khoảng 15–20 cm.',
+                        style: TextStyle(color: Colors.red, fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 20),
+      Row(
+        children: <Widget>[
+          const Expanded(
+            child: Text(
+              'Thư viện bản ghi',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+            ),
+          ),
+          Text('${_records.length} bản ghi',
+              style: const TextStyle(color: Colors.black54)),
+        ],
+      ),
+      const SizedBox(height: 8),
+    ];
+
+    if (_records.isEmpty) {
+      pageChildren.add(
+        Container(
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: const Column(
+            children: <Widget>[
+              Icon(Icons.library_music_outlined,
+                  size: 42, color: Colors.black38),
+              SizedBox(height: 8),
+              Text('Chưa có bản ghi nào.'),
+              Text(
+                'Hãy tạo bản ghi đầu tiên ở phía trên.',
+                style: TextStyle(color: Colors.black54, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else {
+      for (final record in _records) {
+        final totalDurationMs = _playbackDurationMs > 0
+            ? _playbackDurationMs
+            : (((record['durationSeconds'] as num?)?.toInt() ?? 0) * 1000);
+        final durationLabel = _activePath == record['path']
+            ? '${_formatPlaybackTime(_playbackPositionMs)} / ${_formatPlaybackTime(totalDurationMs)}'
+            : _formatDuration(record['durationSeconds']);
+        pageChildren.add(
+          Card(
+            color: Colors.white,
+            margin: const EdgeInsets.only(bottom: 8),
+            child: ListTile(
+              leading: CircleAvatar(
+                backgroundColor: const Color(0xFFE5EEFF),
+                child: Icon(
+                  _activePath == record['path']
+                      ? Icons.volume_up
+                      : Icons.record_voice_over,
+                  color: const Color(0xFF2864D8),
+                ),
+              ),
+              title: Text(
+                record['name'] as String? ?? 'Lời nhắc',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              subtitle: Text(
+                '${record['profile']} • $durationLabel • '
+                '${DateTime.tryParse(record['createdAt'] as String? ?? '')?.toLocal().toString().substring(0, 16) ?? ''}',
+              ),
+              trailing: Wrap(
+                children: <Widget>[
+                  IconButton(
+                    tooltip: 'Nghe thử / Dừng',
+                    onPressed: () => _playRecord(record),
+                    icon: Icon(
+                      _activePath == record['path']
+                          ? Icons.stop_circle
+                          : Icons.play_circle_fill,
+                      color: const Color(0xFF2864D8),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Xóa bản ghi',
+                    onPressed: () => _deleteRecord(record),
+                    icon: const Icon(Icons.delete_outline,
+                        color: Colors.redAccent),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+    }
+
+    pageChildren.add(const SizedBox(height: 12));
+    pageChildren.add(
+      const Text(
+        'Lưu ý: Bản ghi hiện chỉ lưu trên điện thoại này. Phiên bản này là '
+        'thư viện độc lập; chưa gắn vào lịch nhắc nhiệm vụ và chưa đồng bộ '
+        'sang điện thoại của trẻ.',
+        style: TextStyle(color: Colors.black54, fontSize: 12, height: 1.4),
+      ),
+    );
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Giọng nói gia đình'),
+        backgroundColor: Colors.white,
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : SafeArea(
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: pageChildren,
+              ),
+            ),
+    );
+  }
+}
