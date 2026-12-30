@@ -915,6 +915,9 @@ Future<void> loadData() async {
             overdueReminderIntervalMinutes: current.overdueReminderIntervalMinutes,
             overdueReminderLimit: current.overdueReminderLimit,
             overdueVoiceMessage: current.overdueVoiceMessage,
+            // Preserve each reminder's selected family recording when the task
+            // becomes a shared family task after deleting a child's profile.
+            reminderVoiceIds: Map<String, String>.from(current.reminderVoiceIds),
           );
         }
       }
