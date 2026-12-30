@@ -3,13 +3,16 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:image_picker/image_picker.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 import 'package:audioplayers/audioplayers.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_timezone/flutter_timezone.dart';
+import 'package:timezone/data/latest_all.dart' as tzdata;
+import 'package:timezone/timezone.dart' as tz;
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -343,7 +346,7 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.resumed && Platform.isAndroid) {
       final hadExactAlarmPermission = _exactAlarmAllowed;
       _refreshExactAlarmPermission().then((_) {
         if (hadExactAlarmPermission != _exactAlarmAllowed) {
@@ -370,22 +373,56 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
 
   Future<void> _initializeNotifications() async {
     try {
-      const settings = InitializationSettings(android: AndroidInitializationSettings('@mipmap/ic_launcher'));
+      // Local notifications must use the iPhone's actual time zone.
+      tzdata.initializeTimeZones();
+      final timeZoneInfo = await FlutterTimezone.getLocalTimezone();
+      tz.setLocalLocation(tz.getLocation(timeZoneInfo.identifier));
+
+      const settings = InitializationSettings(
+        android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+        iOS: DarwinInitializationSettings(
+          requestAlertPermission: false,
+          requestBadgePermission: false,
+          requestSoundPermission: false,
+          defaultPresentAlert: true,
+          defaultPresentBadge: true,
+          defaultPresentSound: true,
+        ),
+      );
       await _notifications.initialize(settings);
-      // Remove reminders created by the previous version's ordinary notification scheduler.
-      await _notifications.cancelAll();
-      final android = _notifications.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
-      final granted = await android?.requestNotificationsPermission();
-      if (granted == false) {
-        _notificationWarning = 'Hãy bật quyền thông báo cho NHẮC CON để Android hiển thị trạng thái phát giọng nói.';
+
+      if (Platform.isIOS) {
+        final ios = _notifications.resolvePlatformSpecificImplementation<
+            IOSFlutterLocalNotificationsPlugin>();
+        final granted = await ios?.requestPermissions(
+          alert: true,
+          badge: true,
+          sound: true,
+        );
+        if (granted != true) {
+          _notificationWarning =
+              'iPhone chưa cấp quyền thông báo cho NHẮC CON. Vào Cài đặt > Thông báo > NHẮC CON và bật Cho phép thông báo.';
+        }
+      } else if (Platform.isAndroid) {
+        final android = _notifications.resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin>();
+        final granted = await android?.requestNotificationsPermission();
+        if (granted == false) {
+          _notificationWarning =
+              'Hãy bật quyền thông báo cho NHẮC CON trong Cài đặt Android.';
+        }
       }
     } catch (error) {
-      _notificationWarning = 'Chưa kiểm tra được quyền thông báo: $error';
+      _notificationWarning = 'Không khởi tạo được thông báo: $error';
       debugPrint('Notification initialization error: $error');
     }
   }
 
   Future<void> _refreshExactAlarmPermission() async {
+    if (!Platform.isAndroid) {
+      _exactAlarmAllowed = true;
+      return;
+    }
     try {
       _exactAlarmAllowed = await _voiceChannel.invokeMethod<bool>('hasExactAlarmPermission') ?? false;
       if (mounted) setState(() {});
@@ -395,6 +432,7 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
   }
 
   Future<void> _requestExactAlarmPermission() async {
+    if (!Platform.isAndroid) return;
     try {
       await _voiceChannel.invokeMethod<void>('requestExactAlarmPermission');
       if (!mounted) return;
@@ -407,6 +445,29 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
   }
 
   Future<void> _testVoice() async {
+    if (Platform.isIOS) {
+      try {
+        await _notifications.show(
+          2147483000,
+          'NHẮC CON',
+          'Thông báo thử trên iPhone đang hoạt động.',
+          const NotificationDetails(
+            iOS: DarwinNotificationDetails(
+              presentAlert: true,
+              presentBadge: true,
+              presentSound: true,
+            ),
+          ),
+        );
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Không gửi được thông báo thử: $error')),
+          );
+        }
+      }
+      return;
+    }
     try {
       await _voiceChannel.invokeMethod<void>('speakNow', <String, dynamic>{
         'title': 'NHẮC CON',
@@ -417,9 +478,25 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
     }
   }
 
+  int _iosReminderId(String eventId) {
+    // Stable, positive notification ID for each task event.
+    var hash = 0x811c9dc5;
+    for (final unit in eventId.codeUnits) {
+      hash = ((hash ^ unit) * 0x01000193) & 0x7fffffff;
+    }
+    return hash;
+  }
+
   Future<void> _scheduleReminder(TaskItem task) async {
     try {
-      await _voiceChannel.invokeMethod<void>('cancelTaskReminders', <String, dynamic>{'taskId': task.id});
+      if (Platform.isIOS) {
+        await _cancelIosTaskReminders(task.id);
+      } else {
+        await _voiceChannel.invokeMethod<void>(
+          'cancelTaskReminders',
+          <String, dynamic>{'taskId': task.id},
+        );
+      }
       if (!task.remindersActive) return;
 
       final now = DateTime.now();
@@ -427,23 +504,41 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
       final endAt = task.deadlineAt;
       final reminders = <({String key, DateTime at, String message})>[];
       void add(String key, DateTime at, String message) {
-        if (at.isAfter(now)) reminders.add((key: key, at: at, message: message));
+        if (at.isAfter(now)) {
+          reminders.add((key: key, at: at, message: message));
+        }
       }
 
-      add('before_start', startAt.subtract(const Duration(minutes: 10)),
-          'Sắp đến giờ ${task.title}. Con hãy chuẩn bị sách vở và dụng cụ nhé!');
-      add('start', startAt, 'Đã đến giờ ${task.title}. Con hãy bắt đầu nhiệm vụ nhé!');
+      add(
+        'before_start',
+        startAt.subtract(const Duration(minutes: 10)),
+        'Sắp đến giờ ${task.title}. Con hãy chuẩn bị sách vở và dụng cụ nhé!',
+      );
+      add(
+        'start',
+        startAt,
+        'Đã đến giờ ${task.title}. Con hãy bắt đầu nhiệm vụ nhé!',
+      );
       if (task.durationMinutes > 5) {
-        add('before_end', endAt.subtract(const Duration(minutes: 5)),
-            'Chỉ còn 5 phút nữa là hết thời gian ${task.title}. Con hãy cố gắng hoàn thành nhé!');
+        add(
+          'before_end',
+          endAt.subtract(const Duration(minutes: 5)),
+          'Chỉ còn 5 phút nữa là hết thời gian ${task.title}. Con hãy cố gắng hoàn thành nhé!',
+        );
       }
-      add('end', endAt, 'Đã hết thời gian dành cho ${task.title}. Con hãy cập nhật kết quả nhiệm vụ nhé!');
+      add(
+        'end',
+        endAt,
+        'Đã hết thời gian dành cho ${task.title}. Con hãy cập nhật kết quả nhiệm vụ nhé!',
+      );
 
       final overdueBase = endAt.isAfter(now)
           ? endAt.add(Duration(minutes: task.overdueReminderIntervalMinutes))
           : now.add(Duration(minutes: task.overdueReminderIntervalMinutes));
       for (var i = 1; i <= task.overdueReminderLimit; i++) {
-        final at = overdueBase.add(Duration(minutes: task.overdueReminderIntervalMinutes * (i - 1)));
+        final at = overdueBase.add(
+          Duration(minutes: task.overdueReminderIntervalMinutes * (i - 1)),
+        );
         final message = task.overdueVoiceMessage
             .replaceAll('{task}', task.title)
             .replaceAll('{child}', childName(task.childId))
@@ -452,35 +547,82 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
       }
 
       for (final reminder in reminders) {
-        await _voiceChannel.invokeMethod<void>('scheduleReminder', <String, dynamic>{
-          'eventId': '${task.id}:${reminder.key}',
-          'taskId': task.id,
-          'triggerAtMillis': reminder.at.millisecondsSinceEpoch,
-          'title': task.title,
-          'message': reminder.message,
-        });
+        final eventId = '${task.id}:${reminder.key}';
+        if (Platform.isIOS) {
+          await _notifications.zonedSchedule(
+            _iosReminderId(eventId),
+            'NHẮC CON: ${task.title}',
+            reminder.message,
+            tz.TZDateTime.from(reminder.at, tz.local),
+            const NotificationDetails(
+              iOS: DarwinNotificationDetails(
+                presentAlert: true,
+                presentBadge: true,
+                presentSound: true,
+              ),
+            ),
+            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+            payload: eventId,
+          );
+        } else {
+          await _voiceChannel.invokeMethod<void>(
+            'scheduleReminder',
+            <String, dynamic>{
+              'eventId': eventId,
+              'taskId': task.id,
+              'triggerAtMillis': reminder.at.millisecondsSinceEpoch,
+              'title': task.title,
+              'message': reminder.message,
+            },
+          );
+        }
       }
     } catch (error) {
-      debugPrint('Không thể lên lịch nhắc giọng nói: $error');
+      debugPrint('Không thể lên lịch nhắc việc: $error');
+      if (Platform.isIOS) {
+        _notificationWarning = 'Không thể đặt lịch thông báo trên iPhone: $error';
+      }
+    }
+  }
+
+  Future<void> _cancelIosTaskReminders(String taskId) async {
+    const keys = <String>[
+      'before_start', 'start', 'before_end', 'end',
+      'overdue_1', 'overdue_2', 'overdue_3', 'overdue_4', 'overdue_5',
+      'overdue_6', 'overdue_7', 'overdue_8', 'overdue_9', 'overdue_10',
+    ];
+    for (final key in keys) {
+      await _notifications.cancel(_iosReminderId('$taskId:$key'));
     }
   }
 
   Future<void> _cancelReminder(TaskItem task) async {
     try {
-      await _voiceChannel.invokeMethod<void>('cancelTaskReminders', <String, dynamic>{'taskId': task.id});
+      if (Platform.isIOS) {
+        await _cancelIosTaskReminders(task.id);
+      } else {
+        await _voiceChannel.invokeMethod<void>(
+          'cancelTaskReminders',
+          <String, dynamic>{'taskId': task.id},
+        );
+      }
     } catch (error) {
-      debugPrint('Không thể hủy lịch nhắc giọng nói: $error');
+      debugPrint('Không thể hủy lịch nhắc việc: $error');
     }
   }
 
   Future<void> _rebuildAllReminders() async {
     try {
-      await _voiceChannel.invokeMethod<void>('cancelAllReminders');
+      if (Platform.isIOS) {
+        await _notifications.cancelAll();
+      } else {
+        await _voiceChannel.invokeMethod<void>('cancelAllReminders');
+      }
       for (final task in tasks) {
         await _scheduleReminder(task);
       }
     } catch (error) {
-      debugPrint('Không thể đồng bộ lịch nhắc giọng nói: $error');
+      debugPrint('Không thể đồng bộ lịch nhắc việc: $error');
     }
   }
 
@@ -1618,8 +1760,8 @@ Future<void> loadData() async {
                       Text(_exactAlarmAllowed ? 'Đã cấp quyền báo thức chính xác. Android có thể phát lời nhắc sát thời điểm đã đặt.' : 'Chưa có quyền báo thức chính xác. Android có thể trì hoãn lời nhắc khi tiết kiệm pin hoặc khóa màn hình.', style: const TextStyle(fontSize: 12, color: Colors.black54)),
                       const SizedBox(height: 8),
                       Wrap(spacing: 8, runSpacing: 4, children: [
-                        OutlinedButton.icon(onPressed: _requestExactAlarmPermission, icon: const Icon(Icons.alarm), label: const Text('Cấp quyền nhắc đúng giờ')),
-                        TextButton.icon(onPressed: _testVoice, icon: const Icon(Icons.volume_up), label: const Text('Thử giọng nói')),
+                        if (Platform.isAndroid) OutlinedButton.icon(onPressed: _requestExactAlarmPermission, icon: const Icon(Icons.alarm), label: const Text('Cấp quyền nhắc đúng giờ')),
+                        TextButton.icon(onPressed: _testVoice, icon: const Icon(Icons.volume_up), label: Text(Platform.isIOS ? 'Thử thông báo' : 'Thử giọng nói')),
                         OutlinedButton.icon(
                           onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const FamilyVoicePage())),
                           icon: const Icon(Icons.mic),
@@ -2776,22 +2918,17 @@ class FamilyVoicePage extends StatefulWidget {
 }
 
 class _FamilyVoicePageState extends State<FamilyVoicePage> {
-  final AudioRecorder _audioRecorder = AudioRecorder();
-  final AudioPlayer _audioPlayer = AudioPlayer();
   static const String _storageKey = 'nhac_con_family_voice_records_v1';
   static const List<String> _profiles = ['Bố', 'Mẹ', 'Ông', 'Bà', 'Người thân khác'];
   static const List<String> _suggestedPrompts = [
-    'Nhắc trước 10 phút',
-    'Đến giờ bắt đầu',
-    'Còn 5 phút',
-    'Đến giờ kết thúc',
-    'Nhắc quá hạn',
-    'Thông báo gia hạn',
-    'Khen ngợi / Đã hoàn thành',
-    'Lời nhắc chung',
+    'Nhắc trước 10 phút', 'Đến giờ bắt đầu', 'Còn 5 phút',
+    'Đến giờ kết thúc', 'Nhắc quá hạn', 'Thông báo gia hạn',
+    'Khen ngợi / Đã hoàn thành', 'Lời nhắc chung',
   ];
 
   final TextEditingController _nameController = TextEditingController(text: 'Nhắc việc chung');
+  final AudioRecorder _recorder = AudioRecorder();
+  final AudioPlayer _player = AudioPlayer();
   List<Map<String, dynamic>> _records = [];
   String _profile = 'Bố';
   bool _loading = true;
@@ -2802,40 +2939,33 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
   Timer? _playbackProgressTimer;
   int _playbackPositionMs = 0;
   int _playbackDurationMs = 0;
-  bool _progressRequestInFlight = false;
 
   @override
   void initState() {
     super.initState();
-    _audioPlayer.onPlayerComplete.listen((_) => _resetPlaybackUi());
+    _player.onPlayerComplete.listen((_) => _resetPlaybackUi());
     _loadRecords();
   }
 
   void _startPlaybackProgressTimer() {
     _playbackProgressTimer?.cancel();
     _playbackProgressTimer = Timer.periodic(const Duration(milliseconds: 300), (_) async {
-      if (!mounted || _activePath == null || _progressRequestInFlight) return;
-      _progressRequestInFlight = true;
+      if (!mounted || _activePath == null) return;
       try {
-        final position = await _audioPlayer.getCurrentPosition();
-        final duration = await _audioPlayer.getDuration();
+        final position = await _player.getCurrentPosition();
+        final duration = await _player.getDuration();
         if (!mounted) return;
         setState(() {
           _playbackPositionMs = position?.inMilliseconds ?? 0;
           if (duration != null) _playbackDurationMs = duration.inMilliseconds;
         });
-      } catch (_) {
-        // Keep the player usable if progress polling is temporarily unavailable.
-      } finally {
-        _progressRequestInFlight = false;
-      }
+      } catch (_) {}
     });
   }
 
   void _resetPlaybackUi() {
     _playbackProgressTimer?.cancel();
     _playbackProgressTimer = null;
-    _progressRequestInFlight = false;
     if (!mounted) return;
     setState(() {
       _activePath = null;
@@ -2863,16 +2993,11 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
             if (path != null && await File(path).exists()) loaded.add(record);
           }
         }
-      } catch (_) {
-        // Keep the screen usable if old metadata is malformed.
-      }
+      } catch (_) {}
     }
     if (!mounted) return;
-    setState(() {
-      _records = loaded;
-      _loading = false;
-    });
-    if (loaded.length != (jsonDecodeSafe(raw).length)) await _persistRecords();
+    setState(() { _records = loaded; _loading = false; });
+    if (loaded.length != jsonDecodeSafe(raw).length) await _persistRecords();
   }
 
   List<dynamic> jsonDecodeSafe(String? raw) {
@@ -2894,7 +3019,7 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
     if (_busy || _recording) return;
     setState(() => _busy = true);
     try {
-      final granted = await _audioRecorder.hasPermission();
+      final granted = await _recorder.hasPermission();
       if (!granted) {
         _showMessage('Bạn cần cấp quyền micro để ghi âm giọng nói.');
         return;
@@ -2903,20 +3028,9 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
       final voiceDirectory = Directory('${directory.path}/family_voice');
       if (!await voiceDirectory.exists()) await voiceDirectory.create(recursive: true);
       final path = '${voiceDirectory.path}/voice_${DateTime.now().microsecondsSinceEpoch}.m4a';
-      await _audioRecorder.start(
-        const RecordConfig(
-          encoder: AudioEncoder.aacLc,
-          bitRate: 128000,
-          sampleRate: 44100,
-          numChannels: 1,
-        ),
-        path: path,
-      );
+      await _recorder.start(const RecordConfig(encoder: AudioEncoder.aacLc), path: path);
       if (!mounted) return;
-      setState(() {
-        _recording = true;
-        _recordStartedAt = DateTime.now();
-      });
+      setState(() { _recording = true; _recordStartedAt = DateTime.now(); });
     } catch (e) {
       _showMessage('Không thể bắt đầu ghi âm: $e');
     } finally {
@@ -2928,13 +3042,13 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
     if (_busy || !_recording) return;
     setState(() => _busy = true);
     try {
-      final path = await _audioRecorder.stop();
+      final path = await _recorder.stop();
       if (path == null || !await File(path).exists()) {
         _showMessage('Không tìm thấy tệp ghi âm vừa tạo.');
         return;
       }
       final duration = DateTime.now().difference(_recordStartedAt ?? DateTime.now()).inSeconds;
-      if (duration < 1 || (await File(path).length()) < 500) {
+      if (duration < 1 || await File(path).length() < 500) {
         await File(path).delete();
         _showMessage('Bản ghi quá ngắn hoặc không có âm thanh. Hãy thử ghi lại.');
         return;
@@ -2942,11 +3056,8 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
       final name = _nameController.text.trim().isEmpty ? 'Lời nhắc mới' : _nameController.text.trim();
       final record = <String, dynamic>{
         'id': DateTime.now().microsecondsSinceEpoch.toString(),
-        'name': name,
-        'profile': _profile,
-        'path': path,
-        'createdAt': DateTime.now().toIso8601String(),
-        'durationSeconds': duration,
+        'name': name, 'profile': _profile, 'path': path,
+        'createdAt': DateTime.now().toIso8601String(), 'durationSeconds': duration,
       };
       setState(() => _records.insert(0, record));
       await _persistRecords();
@@ -2962,7 +3073,7 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
   Future<void> _playRecord(Map<String, dynamic> record) async {
     final path = record['path'] as String?;
     if (path == null || path.isEmpty || !await File(path).exists()) {
-      _showMessage('Không tìm thấy tệp ghi âm này.');
+      _showMessage('Không tìm thấy tệp âm thanh của bản ghi này.');
       return;
     }
     if (_recording || _busy) {
@@ -2971,15 +3082,15 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
     }
     try {
       if (_activePath == path) {
-        await _audioPlayer.stop();
+        await _player.stop();
         _resetPlaybackUi();
       } else {
-        await _audioPlayer.stop();
+        await _player.stop();
         _resetPlaybackUi();
-        await _audioPlayer.setSource(DeviceFileSource(path));
-        await _audioPlayer.resume();
+        await _player.setSource(DeviceFileSource(path));
+        await _player.resume();
+        final duration = await _player.getDuration();
         if (!mounted) return;
-        final duration = await _audioPlayer.getDuration();
         setState(() {
           _activePath = path;
           _playbackPositionMs = 0;
@@ -2989,7 +3100,7 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
       }
     } catch (e) {
       _resetPlaybackUi();
-      _showMessage('Có lỗi khi phát bản ghi: $e');
+      _showMessage('Không phát được bản ghi: $e');
     }
   }
 
@@ -3009,11 +3120,11 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
     final path = record['path'] as String;
     try {
       if (_activePath == path) {
-        await _audioPlayer.stop();
+        await _player.stop();
         _resetPlaybackUi();
       }
-      final file = File(path);
-      if (await file.exists()) await file.delete();
+      final audioFile = File(path);
+      if (await audioFile.exists()) await audioFile.delete();
       setState(() => _records.removeWhere((item) => item['id'] == record['id']));
       await _persistRecords();
       _showMessage('Đã xóa bản ghi.');
@@ -3031,11 +3142,9 @@ class _FamilyVoicePageState extends State<FamilyVoicePage> {
   void dispose() {
     _playbackProgressTimer?.cancel();
     _nameController.dispose();
-    if (_recording) {
-      _audioRecorder.stop().catchError((_) => null);
-    }
-    _audioRecorder.dispose();
-    _audioPlayer.dispose();
+    if (_recording) _recorder.stop().catchError((_) => null);
+    _recorder.dispose();
+    _player.dispose();
     super.dispose();
   }
 
