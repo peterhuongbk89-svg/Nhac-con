@@ -20,16 +20,26 @@ import UserNotifications
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
 
-    let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "FamilyVoiceNotificationSound")
+    // Flutter returns an optional registrar. Unwrap it before using its messenger;
+    // otherwise Swift cannot infer the MethodChannel handler's parameter types.
+    guard let registrar = engineBridge.pluginRegistry.registrar(
+      forPlugin: "FamilyVoiceNotificationSound"
+    ) else {
+      assertionFailure("Could not create registrar for FamilyVoiceNotificationSound")
+      return
+    }
+
     let channel = FlutterMethodChannel(
       name: familyVoiceChannelName,
       binaryMessenger: registrar.messenger()
     )
-    channel.setMethodCallHandler { [weak self] call, result in
+
+    channel.setMethodCallHandler { [weak self] (call: FlutterMethodCall, result: @escaping FlutterResult) in
       guard call.method == "prepareNotificationSound" else {
         result(FlutterMethodNotImplemented)
         return
       }
+
       guard
         let arguments = call.arguments as? [String: Any],
         let sourcePath = arguments["path"] as? String,
@@ -43,16 +53,26 @@ import UserNotifications
         return
       }
 
+      guard let self = self else {
+        result(FlutterError(
+          code: "APP_DELEGATE_UNAVAILABLE",
+          message: "Không thể khởi tạo bộ xử lý âm thanh thông báo.",
+          details: nil
+        ))
+        return
+      }
+
       do {
-        let soundName = try self?.prepareNotificationSound(
+        let soundName = try self.prepareNotificationSound(
           sourcePath: sourcePath,
           voiceId: voiceId
         )
         result(soundName)
-      } catch let error as NSError {
+      } catch {
+        let nsError = error as NSError
         result(FlutterError(
           code: "SOUND_PREPARATION_FAILED",
-          message: error.localizedDescription,
+          message: nsError.localizedDescription,
           details: nil
         ))
       }
@@ -72,12 +92,21 @@ import UserNotifications
     }
 
     let inputFile = try AVAudioFile(forReading: sourceURL)
-    let duration = Double(inputFile.length) / inputFile.processingFormat.sampleRate
-    guard duration > 0 && duration < 30.0 else {
+    let sampleRate = inputFile.processingFormat.sampleRate
+    guard sampleRate > 0 else {
       throw NSError(
         domain: "FamilyVoiceNotificationSound",
         code: 2,
-        userInfo: [NSLocalizedDescriptionKey: "Âm thanh thông báo iPhone phải ngắn hơn 30 giây."]
+        userInfo: [NSLocalizedDescriptionKey: "Không đọc được tần số lấy mẫu của bản ghi âm."]
+      )
+    }
+
+    let duration = Double(inputFile.length) / sampleRate
+    guard duration > 0 && duration < 30.0 else {
+      throw NSError(
+        domain: "FamilyVoiceNotificationSound",
+        code: 3,
+        userInfo: [NSLocalizedDescriptionKey: "Âm thanh thông báo iPhone phải dài hơn 0 và ngắn hơn 30 giây."]
       )
     }
 
@@ -98,7 +127,8 @@ import UserNotifications
     let soundsDirectory = libraryURL.appendingPathComponent("Sounds", isDirectory: true)
     try FileManager.default.createDirectory(
       at: soundsDirectory,
-      withIntermediateDirectories: true
+      withIntermediateDirectories: true,
+      attributes: nil
     )
     let outputURL = soundsDirectory.appendingPathComponent(fileName)
 
@@ -107,6 +137,7 @@ import UserNotifications
     let outputAttributes = try? FileManager.default.attributesOfItem(atPath: outputURL.path)
     let sourceDate = sourceAttributes?[.modificationDate] as? Date
     let outputDate = outputAttributes?[.modificationDate] as? Date
+
     if
       FileManager.default.fileExists(atPath: outputURL.path),
       let sourceDate,
@@ -120,9 +151,9 @@ import UserNotifications
       try FileManager.default.removeItem(at: outputURL)
     }
 
+    // AVAudioFile decodes the M4A/AAC input to its PCM processing format.
+    // CAF stores that PCM data in a notification-compatible container.
     let format = inputFile.processingFormat
-    // Write the decoded PCM using the same processing format. CAF supports
-    // Linear PCM and AVAudioFile performs the AAC-to-PCM decode while reading.
     let outputFile = try AVAudioFile(
       forWriting: outputURL,
       settings: format.settings,
@@ -134,7 +165,7 @@ import UserNotifications
     guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: bufferCapacity) else {
       throw NSError(
         domain: "FamilyVoiceNotificationSound",
-        code: 3,
+        code: 4,
         userInfo: [NSLocalizedDescriptionKey: "Không thể tạo bộ đệm chuyển đổi âm thanh."]
       )
     }
@@ -142,7 +173,9 @@ import UserNotifications
     do {
       while true {
         try inputFile.read(into: buffer, frameCount: bufferCapacity)
-        if buffer.frameLength == 0 { break }
+        if buffer.frameLength == 0 {
+          break
+        }
         try outputFile.write(from: buffer)
       }
     } catch {
