@@ -21,7 +21,9 @@ import UserNotifications
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
 
     // Register on the same implicit engine used by the Flutter application.
-    let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "NhacConNotificationSound")
+    guard let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "NhacConNotificationSound") else {
+      return
+    }
     let channel = FlutterMethodChannel(
       name: notificationSoundChannelName,
       binaryMessenger: registrar.messenger()
