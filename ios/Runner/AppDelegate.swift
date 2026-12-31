@@ -5,7 +5,7 @@ import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
-  private let familyVoiceChannelName = "nhac_con/family_voice"
+  private let notificationSoundChannelName = "nhac_con/ios_notification_sounds"
 
   override func application(
     _ application: UIApplication,
@@ -20,169 +20,137 @@ import UserNotifications
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
 
-    // Flutter returns an optional registrar. Unwrap it before using its messenger;
-    // otherwise Swift cannot infer the MethodChannel handler's parameter types.
-    guard let registrar = engineBridge.pluginRegistry.registrar(
-      forPlugin: "FamilyVoiceNotificationSound"
-    ) else {
-      assertionFailure("Could not create registrar for FamilyVoiceNotificationSound")
-      return
-    }
-
+    // Register on the same implicit engine used by the Flutter application.
+    let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "NhacConNotificationSound")
     let channel = FlutterMethodChannel(
-      name: familyVoiceChannelName,
+      name: notificationSoundChannelName,
       binaryMessenger: registrar.messenger()
     )
-
-    channel.setMethodCallHandler { [weak self] (call: FlutterMethodCall, result: @escaping FlutterResult) in
+    channel.setMethodCallHandler { [weak self] call, result in
       guard call.method == "prepareNotificationSound" else {
         result(FlutterMethodNotImplemented)
         return
       }
-
       guard
         let arguments = call.arguments as? [String: Any],
-        let sourcePath = arguments["path"] as? String,
-        let voiceId = arguments["voiceId"] as? String
+        let voiceId = arguments["voiceId"] as? String,
+        let sourcePath = arguments["sourcePath"] as? String
       else {
-        result(FlutterError(
-          code: "INVALID_ARGUMENTS",
-          message: "Thiếu đường dẫn hoặc mã bản ghi âm.",
-          details: nil
-        ))
+        result(FlutterError(code: "INVALID_ARGUMENT", message: "Thiếu voiceId hoặc sourcePath", details: nil))
         return
       }
-
-      guard let self = self else {
-        result(FlutterError(
-          code: "APP_DELEGATE_UNAVAILABLE",
-          message: "Không thể khởi tạo bộ xử lý âm thanh thông báo.",
-          details: nil
-        ))
-        return
-      }
-
       do {
-        let soundName = try self.prepareNotificationSound(
-          sourcePath: sourcePath,
-          voiceId: voiceId
-        )
-        result(soundName)
+        let filename = try self?.prepareNotificationSound(voiceId: voiceId, sourcePath: sourcePath)
+        result(filename)
       } catch {
-        let nsError = error as NSError
-        result(FlutterError(
-          code: "SOUND_PREPARATION_FAILED",
-          message: nsError.localizedDescription,
-          details: nil
-        ))
+        result(FlutterError(code: "SOUND_PREPARATION_FAILED", message: error.localizedDescription, details: nil))
       }
     }
   }
 
-  // Converts the app's recorded M4A/AAC file to a CAF/Linear PCM file.
-  // iOS custom notification sounds must be in a supported format and shorter than 30 seconds.
-  private func prepareNotificationSound(sourcePath: String, voiceId: String) throws -> String {
-    let sourceURL = URL(fileURLWithPath: sourcePath)
+  /// Converts the app's existing AAC/M4A recording to a Linear PCM CAF file.
+  /// iOS notification sounds must be in an accepted format and shorter than
+  /// 30 seconds. The original recording is never modified or deleted.
+  private func prepareNotificationSound(voiceId: String, sourcePath: String) throws -> String {
+    let sourceURL = URL(fileURLWithPath: sourcePath).standardizedFileURL
     guard FileManager.default.fileExists(atPath: sourceURL.path) else {
-      throw NSError(
-        domain: "FamilyVoiceNotificationSound",
-        code: 1,
-        userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy file ghi âm đã chọn."]
-      )
+      throw NSError(domain: "NhacConSound", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy bản ghi giọng nói đã chọn."])
+    }
+
+    // Restrict input to the app's family_voice directory to avoid accepting
+    // arbitrary file paths from Flutter arguments.
+    let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].standardizedFileURL
+    let allowedDirectory = documentsURL.appendingPathComponent("family_voice", isDirectory: true).standardizedFileURL
+    let allowedPrefix = allowedDirectory.path.hasSuffix("/") ? allowedDirectory.path : allowedDirectory.path + "/"
+    guard sourceURL.path.hasPrefix(allowedPrefix) else {
+      throw NSError(domain: "NhacConSound", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Đường dẫn bản ghi không thuộc thư viện giọng nói của NHẮC CON."])
     }
 
     let inputFile = try AVAudioFile(forReading: sourceURL)
-    let sampleRate = inputFile.processingFormat.sampleRate
-    guard sampleRate > 0 else {
-      throw NSError(
-        domain: "FamilyVoiceNotificationSound",
-        code: 2,
-        userInfo: [NSLocalizedDescriptionKey: "Không đọc được tần số lấy mẫu của bản ghi âm."]
-      )
+    let inputFormat = inputFile.processingFormat
+    let duration = Double(inputFile.length) / inputFormat.sampleRate
+    guard duration > 0, duration < 30 else {
+      throw NSError(domain: "NhacConSound", code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "Âm thanh thông báo iPhone phải ngắn hơn 30 giây. Bản ghi gốc vẫn được giữ nguyên."])
     }
 
-    let duration = Double(inputFile.length) / sampleRate
-    guard duration > 0 && duration < 30.0 else {
-      throw NSError(
-        domain: "FamilyVoiceNotificationSound",
-        code: 3,
-        userInfo: [NSLocalizedDescriptionKey: "Âm thanh thông báo iPhone phải dài hơn 0 và ngắn hơn 30 giây."]
-      )
-    }
-
-    let safeVoiceId = voiceId.unicodeScalars.map { scalar -> String in
-      let character = Character(scalar)
-      return character.isASCII && (character.isLetter || character.isNumber || character == "-" || character == "_")
-        ? String(character)
-        : "_"
-    }.joined()
-    let fileName = "family_voice_\(safeVoiceId).caf"
-
-    let libraryURL = try FileManager.default.url(
-      for: .libraryDirectory,
-      in: .userDomainMask,
-      appropriateFor: nil,
-      create: true
-    )
+    let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
     let soundsDirectory = libraryURL.appendingPathComponent("Sounds", isDirectory: true)
-    try FileManager.default.createDirectory(
-      at: soundsDirectory,
-      withIntermediateDirectories: true,
-      attributes: nil
-    )
-    let outputURL = soundsDirectory.appendingPathComponent(fileName)
+    try FileManager.default.createDirectory(at: soundsDirectory, withIntermediateDirectories: true)
 
-    // Reuse a converted file when it is at least as new as the source recording.
-    let sourceAttributes = try? FileManager.default.attributesOfItem(atPath: sourceURL.path)
-    let outputAttributes = try? FileManager.default.attributesOfItem(atPath: outputURL.path)
-    let sourceDate = sourceAttributes?[.modificationDate] as? Date
-    let outputDate = outputAttributes?[.modificationDate] as? Date
+    // Stable filename per voice record. A fresh conversion replaces any old
+    // converted copy without touching the user's original M4A file.
+    let safeId = voiceId.unicodeScalars.map { scalar -> String in
+      CharacterSet.alphanumerics.contains(scalar) ? String(scalar) : "_"
+    }.joined()
+    let filename = "nhac_con_voice_\(safeId).caf"
+    let destinationURL = soundsDirectory.appendingPathComponent(filename)
+    let temporaryURL = soundsDirectory.appendingPathComponent(".\(filename).tmp.caf")
+    try? FileManager.default.removeItem(at: temporaryURL)
 
-    if
-      FileManager.default.fileExists(atPath: outputURL.path),
-      let sourceDate,
-      let outputDate,
-      outputDate >= sourceDate
-    {
-      return fileName
-    }
-
-    if FileManager.default.fileExists(atPath: outputURL.path) {
-      try FileManager.default.removeItem(at: outputURL)
-    }
-
-    // AVAudioFile decodes the M4A/AAC input to its PCM processing format.
-    // CAF stores that PCM data in a notification-compatible container.
-    let format = inputFile.processingFormat
-    let outputFile = try AVAudioFile(
-      forWriting: outputURL,
-      settings: format.settings,
-      commonFormat: format.commonFormat,
-      interleaved: format.isInterleaved
-    )
-
-    let bufferCapacity: AVAudioFrameCount = 4096
-    guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: bufferCapacity) else {
-      throw NSError(
-        domain: "FamilyVoiceNotificationSound",
-        code: 4,
-        userInfo: [NSLocalizedDescriptionKey: "Không thể tạo bộ đệm chuyển đổi âm thanh."]
-      )
-    }
-
+    // AVAudioFile decodes AAC/M4A to PCM while reading. Writing the decoded
+    // PCM stream into CAF gives UserNotifications a supported Linear PCM file.
+    let outputSettings: [String: Any] = [
+      AVFormatIDKey: kAudioFormatLinearPCM,
+      AVSampleRateKey: inputFormat.sampleRate,
+      AVNumberOfChannelsKey: Int(inputFormat.channelCount),
+      AVLinearPCMBitDepthKey: 16,
+      AVLinearPCMIsFloatKey: false,
+      AVLinearPCMIsBigEndianKey: false,
+      AVLinearPCMIsNonInterleaved: false
+    ]
     do {
-      while true {
-        try inputFile.read(into: buffer, frameCount: bufferCapacity)
-        if buffer.frameLength == 0 {
-          break
-        }
-        try outputFile.write(from: buffer)
+      let outputFile = try AVAudioFile(forWriting: temporaryURL, settings: outputSettings)
+      let converter = AVAudioConverter(from: inputFormat, to: outputFile.processingFormat)
+      guard let converter = converter else {
+        throw NSError(domain: "NhacConSound", code: 4,
+                      userInfo: [NSLocalizedDescriptionKey: "Không thể chuyển đổi định dạng âm thanh trên iPhone."])
       }
-    } catch {
-      try? FileManager.default.removeItem(at: outputURL)
-      throw error
+
+      let chunkFrames: AVAudioFrameCount = 16_384
+      while inputFile.framePosition < inputFile.length {
+      let remaining = inputFile.length - inputFile.framePosition
+      let framesToRead = AVAudioFrameCount(min(Int64(chunkFrames), remaining))
+      guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: framesToRead) else {
+        throw NSError(domain: "NhacConSound", code: 5,
+                      userInfo: [NSLocalizedDescriptionKey: "Không tạo được vùng đệm âm thanh."])
+      }
+      try inputFile.read(into: inputBuffer, frameCount: framesToRead)
+      var suppliedInput = false
+      var conversionError: NSError?
+      let outputCapacity = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) *
+        outputFile.processingFormat.sampleRate / inputFormat.sampleRate)) + 32
+      guard let outputBuffer = AVAudioPCMBuffer(
+        pcmFormat: outputFile.processingFormat,
+        frameCapacity: max(outputCapacity, 1)
+      ) else {
+        throw NSError(domain: "NhacConSound", code: 6,
+                      userInfo: [NSLocalizedDescriptionKey: "Không tạo được âm thanh đầu ra."])
+      }
+      let status = converter.convert(to: outputBuffer, error: &conversionError) { _, inputStatus in
+        if suppliedInput {
+          inputStatus.pointee = .noDataNow
+          return nil
+        }
+        suppliedInput = true
+        inputStatus.pointee = .haveData
+        return inputBuffer
+      }
+      if let conversionError = conversionError { throw conversionError }
+      if status == .error {
+        throw NSError(domain: "NhacConSound", code: 7,
+                      userInfo: [NSLocalizedDescriptionKey: "Chuyển đổi âm thanh thất bại."])
+      }
+        if outputBuffer.frameLength > 0 { try outputFile.write(from: outputBuffer) }
+      }
     }
 
-    return fileName
+    // The AVAudioFile writer has left scope, so its file handle is closed before
+    // the completed temporary CAF is moved to the final notification filename.
+    try? FileManager.default.removeItem(at: destinationURL)
+    try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
+    return filename
   }
 }

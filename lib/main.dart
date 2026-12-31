@@ -327,8 +327,7 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
   final FlutterLocalNotificationsPlugin _notifications =
       FlutterLocalNotificationsPlugin();
   static const MethodChannel _voiceChannel = MethodChannel('nhac_con/voice_reminders');
-  // Native iOS/Android channel dedicated to the family voice library.
-  static const MethodChannel _familyVoiceChannel = MethodChannel('nhac_con/family_voice');
+  static const MethodChannel _iosSoundChannel = MethodChannel('nhac_con/ios_notification_sounds');
   bool _exactAlarmAllowed = false;
   String? _notificationWarning;
 
@@ -556,40 +555,54 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
         add('overdue_$i', at, message);
       }
 
-      // Resolve the selected family recording for each reminder without
-      // modifying the voice-library files or metadata.
-      final voicePrefs = await SharedPreferences.getInstance();
-      final rawVoiceRecords = voicePrefs.getString('nhac_con_family_voice_records_v1');
-      List<dynamic> voiceRecords = <dynamic>[];
-      if (rawVoiceRecords != null) {
-        try { voiceRecords = jsonDecode(rawVoiceRecords) as List<dynamic>; } catch (_) {}
+      // Load the voice-library index once per scheduling pass. The recording
+      // library itself is intentionally untouched; only its existing metadata
+      // (id/path) is read here.
+      Map<String, String> voicePathsById = <String, String>{};
+      if (Platform.isIOS) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          final raw = prefs.getString('nhac_con_family_voice_records_v1');
+          if (raw != null && raw.isNotEmpty) {
+            final decoded = jsonDecode(raw);
+            if (decoded is List) {
+              for (final item in decoded) {
+                if (item is Map && item['id'] is String && item['path'] is String) {
+                  voicePathsById[item['id'] as String] = item['path'] as String;
+                }
+              }
+            }
+          }
+        } catch (error) {
+          debugPrint('Không đọc được cấu hình giọng nhắc iOS: $error');
+        }
       }
 
       for (final reminder in reminders) {
         final eventId = '${task.id}:${reminder.key}';
-        final selectedVoiceId = task.reminderVoiceIds[reminder.key];
-        String? selectedVoicePath;
-        if (selectedVoiceId != null && selectedVoiceId.isNotEmpty) {
-          for (final item in voiceRecords) {
-            if (item is Map && item['id']?.toString() == selectedVoiceId) {
-              final candidate = item['path']?.toString();
-              if (candidate != null && await File(candidate).exists()) selectedVoicePath = candidate;
-              break;
-            }
-          }
-        }
         if (Platform.isIOS) {
-          String? iosSoundName;
-          if (selectedVoicePath != null) {
+          String? customSoundName;
+          final selectedVoiceId = task.reminderVoiceIds[reminder.key];
+          final selectedVoicePath = selectedVoiceId == null
+              ? null
+              : voicePathsById[selectedVoiceId];
+          if (selectedVoiceId != null && selectedVoiceId.isNotEmpty &&
+              selectedVoicePath != null && selectedVoicePath.isNotEmpty) {
             try {
-              iosSoundName = await _familyVoiceChannel.invokeMethod<String>(
-                'prepareNotificationSound',
-                <String, dynamic>{'path': selectedVoicePath, 'voiceId': selectedVoiceId},
-              );
+              if (await File(selectedVoicePath).exists()) {
+                customSoundName = await _iosSoundChannel.invokeMethod<String>(
+                  'prepareNotificationSound',
+                  <String, dynamic>{
+                    'voiceId': selectedVoiceId,
+                    'sourcePath': selectedVoicePath,
+                  },
+                );
+              }
             } catch (error) {
-              debugPrint('Không chuẩn bị được âm thanh thông báo iOS: $error');
+              debugPrint('Không chuẩn bị được âm thanh cho $eventId: $error');
             }
           }
+
           await _notifications.zonedSchedule(
             _iosReminderId(eventId),
             'NHẮC CON: ${task.title}',
@@ -600,7 +613,7 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
                 presentAlert: true,
                 presentBadge: true,
                 presentSound: true,
-                sound: iosSoundName,
+                sound: customSoundName,
               ),
             ),
             androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
@@ -615,7 +628,6 @@ class _ParentHomePageState extends State<ParentHomePage> with WidgetsBindingObse
               'triggerAtMillis': reminder.at.millisecondsSinceEpoch,
               'title': task.title,
               'message': reminder.message,
-              'voicePath': selectedVoicePath,
             },
           );
         }
@@ -915,9 +927,6 @@ Future<void> loadData() async {
             overdueReminderIntervalMinutes: current.overdueReminderIntervalMinutes,
             overdueReminderLimit: current.overdueReminderLimit,
             overdueVoiceMessage: current.overdueVoiceMessage,
-            // Preserve each reminder's selected family recording when the task
-            // becomes a shared family task after deleting a child's profile.
-            reminderVoiceIds: Map<String, String>.from(current.reminderVoiceIds),
           );
         }
       }
