@@ -5,7 +5,7 @@ import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
-  private let notificationSoundChannelName = "nhac_con/ios_notification_sounds"
+  private let notificationSoundChannelName = "nhac_con/family_voice"
 
   override func application(
     _ application: UIApplication,
@@ -36,7 +36,7 @@ import UserNotifications
       guard
         let arguments = call.arguments as? [String: Any],
         let voiceId = arguments["voiceId"] as? String,
-        let sourcePath = arguments["sourcePath"] as? String
+        let sourcePath = arguments["path"] as? String
       else {
         result(FlutterError(code: "INVALID_ARGUMENT", message: "Thiếu voiceId hoặc sourcePath", details: nil))
         return
